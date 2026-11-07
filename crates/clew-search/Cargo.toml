@@ -1,0 +1,11 @@
+[package]
+name = "clew-search"
+description = "Clew's Monte-Carlo graph search and self-play"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+clew-core.workspace = true
+howdah-arimaa.workspace = true

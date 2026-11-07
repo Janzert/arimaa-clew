@@ -10,6 +10,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "clew-search"
+version = "0.1.0"
+dependencies = [
+ "clew-core",
+ "howdah-arimaa",
+]
+
+[[package]]
 name = "howdah-arimaa"
 version = "0.1.0"
 source = "git+https://github.com/Janzert/howdah?rev=d8ee919e3bb6ba44a9eb85b2afab06e4c4fd67a5#d8ee919e3bb6ba44a9eb85b2afab06e4c4fd67a5"
