@@ -142,7 +142,7 @@ struct SelfPlay {
 impl SelfPlay {
     #[new]
     #[pyo3(signature = (
-        games = 256, full_visits = 400, fast_visits = 80, full_fraction = 0.25, turn_cap = 300,
+        games = 256, full_visits = 400, fast_visits = 80, full_fraction = 0.25, turn_cap = 300, cap_score = false,
         temp_start = 0.8, temp_end = 0.2, temp_halflife = 8.0, temp_setup = 1.0, random_mirror = true,
         c_puct = 1.1, fpu_reduction = 0.2, root_fpu_reduction = 0.0, dirichlet_total_alpha = 10.0,
         noise_fraction = 0.25, root_policy_temp = 1.1, forced_k = 2.0, max_nodes = 5000,
@@ -155,6 +155,7 @@ impl SelfPlay {
         fast_visits: u32,
         full_fraction: f64,
         turn_cap: u32,
+        cap_score: bool,
         temp_start: f64,
         temp_end: f64,
         temp_halflife: f64,
@@ -195,6 +196,7 @@ impl SelfPlay {
             fast_visits,
             full_fraction,
             turn_cap,
+            cap_score,
             temp_start,
             temp_end,
             temp_halflife,

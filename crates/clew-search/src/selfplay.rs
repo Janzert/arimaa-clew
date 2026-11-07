@@ -25,8 +25,10 @@ pub struct SelfPlayConfig {
     pub fast_visits: u32,
     /// Chance a decision gets a full search.
     pub full_fraction: f64,
-    /// Movement turns before a game is capped (no result).
+    /// Movement turns before a game is capped (no result, or the score
+    /// rule's with `cap_score`).
     pub turn_cap: u32,
+    pub cap_score: bool,
     /// Move choice temperature: from `temp_start` at the first turn down to
     /// `temp_end`, halving every `temp_halflife` turns. Setups use
     /// `temp_setup`.
@@ -48,6 +50,7 @@ impl Default for SelfPlayConfig {
             fast_visits: 80,
             full_fraction: 0.25,
             turn_cap: 300,
+            cap_score: false,
             temp_start: 0.8,
             temp_end: 0.2,
             temp_halflife: 8.0,
@@ -120,9 +123,11 @@ fn repeated_flag(game: &Game, state: &State) -> bool {
 }
 
 impl Slot {
-    fn new(turn_cap: u32, seed: u64) -> Slot {
+    fn new(turn_cap: u32, cap_score: bool, seed: u64) -> Slot {
+        let mut game = Game::new(turn_cap);
+        game.cap_score = cap_score;
         Slot {
-            game: Game::new(turn_cap),
+            game,
             tree: Tree::new(),
             rng: Rng::new(seed),
             decision: None,
@@ -282,7 +287,7 @@ impl Slot {
 
     fn finish_game(&mut self, cfg: &SelfPlayConfig) {
         let seed = self.rng.next_u64();
-        let mut done = std::mem::replace(self, Slot::new(cfg.turn_cap, seed));
+        let mut done = std::mem::replace(self, Slot::new(cfg.turn_cap, cfg.cap_score, seed));
         self.records = std::mem::take(&mut done.records);
         self.stats = done.stats;
         let outcome = done.game.state.outcome.unwrap();
@@ -321,7 +326,7 @@ pub struct SelfPlay {
 impl SelfPlay {
     pub fn new(cfg: SelfPlayConfig) -> SelfPlay {
         let mut rng = Rng::new(cfg.seed);
-        let slots = (0..cfg.games).map(|_| Slot::new(cfg.turn_cap, rng.next_u64())).collect();
+        let slots = (0..cfg.games).map(|_| Slot::new(cfg.turn_cap, cfg.cap_score, rng.next_u64())).collect();
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
         SelfPlay {
             cfg,

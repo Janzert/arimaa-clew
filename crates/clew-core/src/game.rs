@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 
+use howdah_arimaa::Color;
+
 use crate::action::Action;
 use crate::convert::move_notation;
 use crate::state::{Repetitions, State, repetition_key};
@@ -20,6 +22,12 @@ pub struct Game {
     current_start: State,
     /// Movement turns after which the game is capped (0 for none).
     pub turn_cap: u32,
+    /// Decide a capped game by arimaa.com's score rule (more pieces at the
+    /// latest turn where the counts differ, else silver) instead of no
+    /// result.
+    pub cap_score: bool,
+    /// Gold's and silver's piece counts at the start of each turn.
+    counts: Vec<(u32, u32)>,
 }
 
 impl Default for Game {
@@ -38,6 +46,8 @@ impl Game {
             current: Vec::new(),
             current_start: state,
             turn_cap,
+            cap_score: false,
+            counts: Vec::new(),
         }
     }
 
@@ -50,6 +60,8 @@ impl Game {
             current: Vec::new(),
             current_start: state,
             turn_cap,
+            cap_score: false,
+            counts: Vec::new(),
         };
         if state.is_turn_start() {
             *g.reps.entry(repetition_key(&state.board, state.side)).or_default() += 1;
@@ -81,8 +93,17 @@ impl Game {
             self.current_start = next;
             if next.is_turn_start() {
                 *self.reps.entry(repetition_key(&next.board, next.side)).or_default() += 1;
+                let (us, them) = (next.board.occ[0].count_ones(), next.board.occ[1].count_ones());
+                self.counts.push(if next.side == Color::Gold { (us, them) } else { (them, us) });
                 if self.turn_cap > 0 && next.turn >= self.turn_cap && next.outcome.is_none() {
                     self.state.cap();
+                    if self.cap_score {
+                        let winner =
+                            self.counts.iter().rev().find(|(g, s)| g != s).map_or(Color::Silver, |(g, s)| {
+                                if g > s { Color::Gold } else { Color::Silver }
+                            });
+                        self.state.outcome.as_mut().unwrap().winner = Some(winner);
+                    }
                 }
             }
         }

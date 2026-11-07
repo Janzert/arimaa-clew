@@ -126,3 +126,22 @@ fn encoding_marks_steps_left_and_setup() {
         assert_eq!(pieces as u32, s.board.all().count_ones());
     }
 }
+
+#[test]
+fn the_score_rule_decides_a_capped_game() {
+    // Gold has an extra rabbit.
+    let board = short([
+        "      rr", "        ", "        ", "       e", "E       ", "        ", "        ", "RRR     ",
+    ]);
+    let pos = Position::from_short_string(Color::Gold, &board).unwrap();
+    let start = State::at_turn_start(from_position(&pos), Color::Gold);
+    for (cap_score, winner) in [(false, None), (true, Some(Color::Gold))] {
+        let mut g = Game::from_state(start, 1);
+        g.cap_score = cap_score;
+        assert!(g.play(Action::Step { from: 24, dir: Dir::N }));
+        assert!(g.play(Action::Pass));
+        let o = g.state.outcome.expect("capped");
+        assert_eq!(o.reason, clew_core::Reason::Cap);
+        assert_eq!(o.winner, winner);
+    }
+}
