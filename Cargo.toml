@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["crates/clew-core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/Janzert/arimaa-clew"
+
+[workspace.dependencies]
+howdah-arimaa = { git = "https://github.com/Janzert/howdah", rev = "d8ee919e3bb6ba44a9eb85b2afab06e4c4fd67a5" }
+clew-core = { path = "crates/clew-core" }
+
+[profile.release]
+debug = 1
+
+[profile.test]
+opt-level = 2

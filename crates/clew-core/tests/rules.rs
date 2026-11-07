@@ -1,0 +1,128 @@
+//! Rules that random games rarely reach: repetition, the no-null-turn rule,
+//! and the mirror symmetry the encoder and training rely on.
+
+use std::collections::HashSet;
+
+use clew_core::board::Dir;
+use clew_core::convert::from_position;
+use clew_core::encode::{INPUT_SIZE, encode};
+use clew_core::{Action, Game, NoRepetitions, State};
+use howdah_arimaa::{Color, Position};
+
+fn game_from(short: &str) -> Game {
+    let pos = Position::from_short_string(Color::Gold, short).unwrap();
+    Game::from_state(State::at_turn_start(from_position(&pos), Color::Gold), 0)
+}
+
+fn short(rank8_to_1: [&str; 8]) -> String {
+    format!("[{}]", rank8_to_1.concat())
+}
+
+#[test]
+fn third_repetition_is_refused() {
+    let board = short([
+        "      rr", "        ", "        ", "       e", "E       ", "        ", "        ", "RR      ",
+    ]);
+    let mut g = game_from(&board);
+    let step = |sq: u8, dir| Action::Step { from: sq, dir };
+    // Gold's elephant goes a4-a5 and back, silver's h5-h4 and back.
+    // Silver's moves are in its own frame, ranks mirrored: h5 (39) is its
+    // square 31, and its "north" is toward rank 1.
+    let cycle = [
+        (step(24, Dir::N), true),
+        (step(39 ^ 56, Dir::N), true),
+        (step(32, Dir::S), true),
+        (step(31 ^ 56, Dir::S), true),
+    ];
+    // The start position stands for the first time; after one cycle, the
+    // second. A second cycle can't finish: its last move would make the
+    // third.
+    for round in 0..2 {
+        for (i, (a, _)) in cycle.iter().enumerate() {
+            let last = round == 1 && i == 3;
+            assert!(g.play(*a), "round {round} move {i}: {a:?}");
+            let legal_pass = g.state.play(Action::Pass, &g.reps).is_some();
+            assert_eq!(legal_pass, !last, "round {round} move {i}: pass");
+            if !last {
+                assert!(g.play(Action::Pass));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_turn_must_change_the_board() {
+    let board = short([
+        "      rr", "        ", "        ", "       e", "E       ", "        ", "        ", "RR      ",
+    ]);
+    let g = game_from(&board);
+    let s = g.state.play(Action::Step { from: 24, dir: Dir::N }, &NoRepetitions).unwrap();
+    let s = s.play(Action::Step { from: 32, dir: Dir::S }, &NoRepetitions).unwrap();
+    // Back where it started, with two steps left: no pass, but more steps.
+    assert_eq!(s.board, s.start);
+    assert!(s.play(Action::Pass, &NoRepetitions).is_none());
+    let s = s.play(Action::Step { from: 24, dir: Dir::N }, &NoRepetitions).unwrap();
+    // The fourth step can't return to the start either.
+    assert!(s.play(Action::Step { from: 32, dir: Dir::S }, &NoRepetitions).is_none());
+    assert!(s.play(Action::Pass, &NoRepetitions).is_some());
+}
+
+fn random_states(seed: u64, n: usize) -> Vec<State> {
+    let mut rng = seed;
+    let mut next = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let mut out = Vec::new();
+    while out.len() < n {
+        let mut g = Game::new(300);
+        while !g.state.is_terminal() && out.len() < n {
+            let legal = g.legal_actions();
+            let (a, s) = legal[(next() % legal.len() as u64) as usize];
+            g.advance(a, s);
+            if !g.state.is_setup() && next() % 5 == 0 {
+                out.push(g.state);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn mirroring_maps_legal_actions_and_planes() {
+    for s in random_states(42, 400) {
+        let m = s.mirrored();
+        let ours: HashSet<(usize, u64)> = s
+            .legal_actions(&NoRepetitions)
+            .iter()
+            .map(|(a, n)| (a.mirrored().index(), n.mirrored().key()))
+            .collect();
+        let theirs: HashSet<(usize, u64)> =
+            m.legal_actions(&NoRepetitions).iter().map(|(a, n)| (a.index(), n.key())).collect();
+        assert_eq!(ours, theirs, "\n{}", s.board.diagram());
+        let mut a = vec![0.0; INPUT_SIZE];
+        let mut b = vec![0.0; INPUT_SIZE];
+        encode(&s, false, true, &mut a);
+        encode(&m, false, false, &mut b);
+        assert_eq!(a, b);
+    }
+}
+
+#[test]
+fn encoding_marks_steps_left_and_setup() {
+    let mut a = vec![0.0; INPUT_SIZE];
+    encode(&State::new(), false, false, &mut a);
+    assert!(a[52 * 64..53 * 64].iter().all(|&x| x == 1.0));
+    assert_eq!(a[53 * 64], 1.0);
+    assert!(a[48 * 64..52 * 64].iter().all(|&x| x == 0.0));
+    for s in random_states(7, 50) {
+        encode(&s, true, false, &mut a);
+        let plane = 48 + (4 - s.steps_left as usize);
+        assert!(a[plane * 64..(plane + 1) * 64].iter().all(|&x| x == 1.0));
+        assert!(a[54 * 64..55 * 64].iter().all(|&x| x == 1.0));
+        let pieces: f32 = a[..12 * 64].iter().sum();
+        assert_eq!(pieces as u32, s.board.all().count_ones());
+    }
+}
