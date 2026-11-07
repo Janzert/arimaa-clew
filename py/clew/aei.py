@@ -3,7 +3,8 @@
     python -m clew.aei --net NET.pt [--visits 400] [--device cuda]
 
 Options over AEI (``setoption name X value Y``): ``visits`` (playouts per
-decision), ``setup_visits``, and the standard time-control options, which
+decision), ``setup_visits``, ``batch`` (positions per network call, with
+virtual loss; 16 by default), and the standard time-control options, which
 cap each turn's search by time. Searches run to completion; ``stop`` and
 pondering are accepted and ignored.
 """
@@ -34,12 +35,13 @@ class Aei:
         self.engine = Engine()
         self.visits = visits
         self.setup_visits = setup_visits
+        self.batch = 16
         self.tc = {}
 
     def evaluate(self, x):
         with torch.inference_mode():
             p, v = self.net(torch.from_numpy(x).to(self.device))
-            return p[0].float().cpu().numpy(), float(torch.tanh(v[0]))
+            return p.float().cpu().numpy(), torch.tanh(v).float().cpu().numpy()
 
     def turn_seconds(self):
         """Time for this turn from the time control, or 0 for none."""
@@ -57,7 +59,7 @@ class Aei:
 
     def go(self):
         move, q, playouts = self.engine.search_turn(
-            self.evaluate, self.visits, self.turn_seconds(), self.setup_visits
+            self.evaluate, self.visits, self.turn_seconds(), self.setup_visits, self.batch
         )
         say(f"info score {int(round(q * 1000))}")
         say(f"log playouts {playouts}, value {q:+.3f}")
@@ -89,6 +91,8 @@ class Aei:
                         self.visits = int(value)
                     elif name == "setup_visits":
                         self.setup_visits = int(value)
+                    elif name == "batch":
+                        self.batch = int(value)
                     elif name in TIME_OPTIONS:
                         self.tc[name] = float(value or 0)
                 elif cmd == "makemove":

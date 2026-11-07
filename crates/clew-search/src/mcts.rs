@@ -89,6 +89,8 @@ pub struct Node {
     pub q: f32,
     pub evaluated: bool,
     pub terminal: Option<f32>,
+    /// Waiting for an evaluation in a gathered batch.
+    pub pending: bool,
 }
 
 impl Node {
@@ -102,6 +104,7 @@ impl Node {
             q: terminal.unwrap_or(0.0),
             evaluated: terminal.is_some(),
             terminal,
+            pending: false,
         }
     }
 }
@@ -129,6 +132,8 @@ pub struct Tree {
     gumbel: Option<GumbelRoot>,
     /// Don't prove wins at expansion (for the plain-AlphaZero baseline).
     pub no_proofs: bool,
+    /// Leaves gathered for one batched evaluation, with their paths.
+    batch: Vec<(u32, Vec<(u32, usize)>)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -245,6 +250,48 @@ impl Tree {
         self.pending
     }
 
+    /// Runs up to `max` playouts, gathering distinct leaves to evaluate in
+    /// one batch. A leaf waiting for its evaluation counts as a loss to the
+    /// parent choosing it again (virtual loss), and a playout that reaches
+    /// one anyway ends the gathering (its visits are taken back). Returns
+    /// the leaves, in the order [`Tree::expand_gathered`] wants their
+    /// outputs, and the number of playouts that ended without needing one.
+    pub fn gather(&mut self, reps: &impl Repetitions, cfg: &SearchConfig, max: usize) -> (Vec<u32>, u32) {
+        let mut done = 0;
+        for _ in 0..max {
+            match self.playout(reps, cfg) {
+                Playout::Done => done += 1,
+                Playout::Evaluate(id) => {
+                    self.pending = NONE;
+                    if self.nodes[id as usize].pending {
+                        for &(n, e) in &self.path {
+                            self.nodes[n as usize].edges[e].n -= 1;
+                        }
+                        self.path.clear();
+                        break;
+                    }
+                    self.nodes[id as usize].pending = true;
+                    let path = std::mem::take(&mut self.path);
+                    self.batch.push((id, path));
+                }
+            }
+        }
+        (self.batch.iter().map(|b| b.0).collect(), done)
+    }
+
+    /// Evaluations for the gathered leaves, in order: `logits` is
+    /// leaves × `NUM_ACTIONS`.
+    pub fn expand_gathered(&mut self, reps: &impl Repetitions, logits: &[f32], values: &[f32]) {
+        let batch = std::mem::take(&mut self.batch);
+        let width = clew_core::NUM_ACTIONS;
+        for (k, (id, path)) in batch.into_iter().enumerate() {
+            self.nodes[id as usize].pending = false;
+            self.pending = id;
+            self.path = path;
+            self.expand(reps, &logits[k * width..(k + 1) * width], values[k]);
+        }
+    }
+
     /// Runs one playout from the root until it needs an evaluation or ends.
     pub fn playout(&mut self, reps: &impl Repetitions, cfg: &SearchConfig) -> Playout {
         self.path.clear();
@@ -336,7 +383,14 @@ impl Tree {
         let mut best = 0;
         let mut best_score = f32::NEG_INFINITY;
         for (i, e) in node.edges.iter().enumerate() {
-            let q = if e.n == 0 || e.child == NONE { fpu } else { self.child_q(e) };
+            let q = if e.n == 0 || e.child == NONE {
+                fpu
+            } else if !self.nodes[e.child as usize].evaluated {
+                // Waiting for its evaluation: a virtual loss.
+                -1.0
+            } else {
+                self.child_q(e)
+            };
             let score = puct(q, e.prior, e.n, sqrt_total, cfg.c_puct);
             if score > best_score {
                 best_score = score;
@@ -664,6 +718,48 @@ fn set_priors(edges: &mut [Edge], temp: f32) {
 mod tests {
     use super::*;
     use clew_core::{Game, NUM_ACTIONS};
+
+    /// Gathered batches with virtual loss: distinct leaves per batch, visit
+    /// counts that add up, and the same goal found.
+    #[test]
+    fn gathered_batches_search_soundly() {
+        use clew_core::convert::from_position;
+        use howdah_arimaa::{Color, Position};
+        let ranks =
+            ["      r ", "        ", "R       ", "        ", "    e   ", "        ", "        ", "     ERR"];
+        let pos = Position::from_short_string(Color::Gold, &format!("[{}]", ranks.concat())).unwrap();
+        let game = Game::from_state(State::at_turn_start(from_position(&pos), Color::Gold), 0);
+        let cfg = SearchConfig { prove_wins: false, ..SearchConfig::default() };
+        let mut tree = Tree::new();
+        tree.no_proofs = true;
+        tree.set_root(game.state, &game.reps, cfg.max_nodes);
+        let mut done = 0u32;
+        let mut batches = 0;
+        let mut rng = Rng::new(9);
+        let mut prepared = false;
+        while done < 2000 {
+            if !prepared && tree.root_node().evaluated {
+                tree.prepare_root(&cfg, false, &mut rng);
+                prepared = true;
+            }
+            let (leaves, finished) = tree.gather(&game.reps, &cfg, 16);
+            let mut seen = std::collections::HashSet::new();
+            assert!(leaves.iter().all(|l| seen.insert(*l)), "a leaf twice in one batch");
+            done += finished + leaves.len() as u32;
+            if !leaves.is_empty() {
+                batches += 1;
+                let logits = vec![0.0; leaves.len() * NUM_ACTIONS];
+                tree.expand_gathered(&game.reps, &logits, &vec![0.0; leaves.len()]);
+            }
+        }
+        assert!(batches < 400, "{batches} batches for 2000 playouts");
+        let root = tree.root_node();
+        let visits: u32 = root.edges.iter().map(|e| e.n).sum();
+        assert_eq!(root.n, 1 + visits);
+        assert!(tree.nodes.iter().all(|n| !n.pending));
+        let best = root.edges.iter().max_by_key(|e| e.n).unwrap();
+        assert_eq!(best.action, Action::Step { from: 40, dir: clew_core::Dir::N });
+    }
 
     #[test]
     fn halving_schedule_matches_mctx() {

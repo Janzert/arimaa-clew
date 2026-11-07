@@ -11,10 +11,10 @@ use clew_core::convert::{move_notation, state_from_game};
 use clew_core::encode::{INPUT_SIZE, NUM_PLANES, encode};
 use clew_core::state::{Phase, State, repetition_key};
 use clew_core::{Action, NUM_ACTIONS, Repetitions};
-use clew_search::mcts::{Playout, SearchConfig, Tree};
+use clew_search::mcts::{SearchConfig, Tree};
 use clew_search::rng::Rng;
 use howdah_arimaa::{Color, Position};
-use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray1};
+use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -107,9 +107,10 @@ impl Engine {
 
     /// Searches the whole turn (or setup) one decision at a time and returns
     /// (notation, root value of the first decision, total playouts).
-    /// `evaluate(planes)` takes float32 (1, planes, 8, 8) and returns
-    /// (logits float32 (NUM_ACTIONS,), value in [-1, 1]).
-    #[pyo3(signature = (evaluate, visits, seconds = 0.0, setup_visits = 0))]
+    /// `evaluate(planes)` takes float32 (n, planes, 8, 8) and returns
+    /// (logits float32 (n, NUM_ACTIONS), values float32 (n,) in [-1, 1]);
+    /// up to `batch` positions go in one call (virtual loss).
+    #[pyo3(signature = (evaluate, visits, seconds = 0.0, setup_visits = 0, batch = 16))]
     fn search_turn(
         &mut self,
         py: Python<'_>,
@@ -117,6 +118,7 @@ impl Engine {
         visits: u32,
         seconds: f64,
         setup_visits: u32,
+        batch: u32,
     ) -> PyResult<(String, f32, u64)> {
         let (start, reps) = self.clew_state();
         if start.is_terminal() {
@@ -127,7 +129,7 @@ impl Engine {
         let mut actions: Vec<Action> = Vec::new();
         let mut first_q = None;
         let mut total = 0u64;
-        let mut input = vec![0f32; INPUT_SIZE];
+        let mut input = Vec::new();
         while state.side == start.side && !state.is_terminal() {
             let legal = state.legal_actions(&reps);
             if legal.is_empty() {
@@ -161,26 +163,33 @@ impl Engine {
                 if prepared && (done >= budget || deadline.is_some_and(|d| t0.elapsed().as_secs_f64() >= d)) {
                     break;
                 }
-                match self.tree.playout(&reps, &self.cfg) {
-                    Playout::Evaluate(id) => {
-                        let s = self.tree.nodes[id as usize].state;
-                        let rep = !s.is_setup()
-                            && reps.count(repetition_key(&s.start, s.side))
-                                >= if s.turn == start.turn { 2 } else { 1 };
-                        encode(&s, rep, false, &mut input);
-                        let arr = PyArray1::from_vec(py, input.clone()).reshape([1, NUM_PLANES, 8, 8])?;
-                        let out = evaluate.call1((arr,))?;
-                        let (logits, value): (PyReadonlyArray1<f32>, f32) = out.extract()?;
-                        let l = logits.as_slice().map_err(err)?;
-                        if l.len() != NUM_ACTIONS {
-                            return Err(err("logits have the wrong length"));
-                        }
-                        self.tree.expand(&reps, l, value);
-                    }
-                    Playout::Done => {}
+                let want = if prepared { (budget - done).clamp(1, batch.max(1)) as usize } else { 1 };
+                let (leaves, finished) = self.tree.gather(&reps, &self.cfg, want);
+                done += finished;
+                total += finished as u64;
+                if leaves.is_empty() {
+                    continue;
                 }
-                done += 1;
-                total += 1;
+                let k = leaves.len();
+                input.resize(k * INPUT_SIZE, 0.0);
+                for (j, &id) in leaves.iter().enumerate() {
+                    let s = self.tree.nodes[id as usize].state;
+                    let rep = !s.is_setup()
+                        && reps.count(repetition_key(&s.start, s.side))
+                            >= if s.turn == start.turn { 2 } else { 1 };
+                    encode(&s, rep, false, &mut input[j * INPUT_SIZE..(j + 1) * INPUT_SIZE]);
+                }
+                let arr = PyArray1::from_vec(py, input.clone()).reshape([k, NUM_PLANES, 8, 8])?;
+                let out = evaluate.call1((arr,))?;
+                let (logits, values): (PyReadonlyArray2<f32>, PyReadonlyArray1<f32>) = out.extract()?;
+                let l = logits.as_slice().map_err(err)?;
+                let v = values.as_slice().map_err(err)?;
+                if l.len() != k * NUM_ACTIONS || v.len() != k {
+                    return Err(err("the network's outputs don't match the batch"));
+                }
+                self.tree.expand_gathered(&reps, l, v);
+                done += k as u32;
+                total += k as u64;
             }
             let root = self.tree.root_node();
             if first_q.is_none() {
