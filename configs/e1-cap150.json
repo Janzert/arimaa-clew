@@ -1,0 +1,20 @@
+{
+  "_comment": "E1 arm: the default recipe with a 150-turn cap (capped games score 0).",
+  "net": {
+    "blocks": 6,
+    "channels": 64
+  },
+  "selfplay": {
+    "games": 768,
+    "full_visits": 200,
+    "fast_visits": 40,
+    "turn_cap": 150,
+    "max_nodes": 3000
+  },
+  "train": {
+    "shard_samples": 20000,
+    "min_samples": 20000,
+    "lr": 0.01,
+    "reuse": 4.0
+  }
+}
