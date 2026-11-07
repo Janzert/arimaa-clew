@@ -163,5 +163,7 @@ With Gumbel search at ~16 simulations a decision, it can run away: with
 the Gumbel noise scaled down after a turn's first decision, pass went
 from 5% to 89% of top targets in 18 generations. The improved policy
 target then mostly follows the prior, and only the noise keeps other
-actions in play. With full noise at every decision it stays near PUCT's
-level. The run loop warns when the share stays above 70%.
+actions in play. Full noise at every decision slows the drift but
+doesn't stop it: a second run reached 90% by 1e16 FLOPs. Its games grew
+to over 100 turns, and its nets lost 97.5% of games to the PUCT run's at
+equal compute. The run loop warns when the share stays above 70%.
