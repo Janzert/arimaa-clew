@@ -58,8 +58,15 @@ def generate(sps, model, device, want):
     parts, n = [], 0
     model.eval()
     inflight = [None, None]
+    t0 = last = time.time()
     with torch.inference_mode():
         while n < want:
+            if time.time() - last > 300:
+                last = time.time()
+                st = combined_stats(sps)
+                log(f"  ... {n} records, {st['games']} games finished, {st['evals']} evals "
+                    f"({st['evals'] / (last - t0):.0f}/s this call incl. earlier), "
+                    f"mean turns {st['turns'] / max(1, st['games']):.0f}")
             for g, sp in enumerate(sps):
                 if inflight[g] is not None:
                     p, v = inflight[g]
