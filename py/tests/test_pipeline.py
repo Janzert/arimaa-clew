@@ -122,3 +122,12 @@ def test_feature_planes_through_the_pipeline():
 
     assert input_mode(clew.NUM_PLANES + clew.FEATURE_PLANES) == (False, True)
     assert input_mode(clew.NUM_PLANES_SINGLE) == (True, False)
+
+
+def test_nested_bottleneck_net():
+    net = Net(NetConfig(blocks=3, channels=96, block="nbt", gpool_every=1)).eval()
+    p, v = net(torch.zeros(2, clew.NUM_PLANES, 8, 8))
+    assert p.shape == (2, clew.NUM_ACTIONS)
+    default = count_flops(Net(NetConfig()), aux=False)
+    nbt = count_flops(net, aux=False)
+    assert 0.5 < nbt / default < 2.0, (nbt, default)

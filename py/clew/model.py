@@ -27,6 +27,10 @@ class NetConfig:
     gpool_channels: int = 16
     head_channels: int = 32
     value_hidden: int = 64
+    # "res" (two 3x3 convolutions) or "nbt" (KataGo's nested bottleneck: a
+    # 1x1 down to half the channels, two inner residual pairs of 3x3, a 1x1
+    # back up), for experiment E6.
+    block: str = "res"
     # Input planes: 56, or 58 for single-step mode (experiment E3), plus 6
     # with the rules-derived features (experiment E10).
     in_planes: int = NUM_PLANES
@@ -79,15 +83,36 @@ class Block(nn.Module):
         return x + y
 
 
+class NestedBottleneck(nn.Module):
+    """KataGo's nested bottleneck block: preactivation 1x1 down, two
+    residual pairs of 3x3 convolutions at the narrower width, 1x1 up."""
+
+    def __init__(self, c, gpool_c=0):
+        super().__init__()
+        b = c // 2
+        self.bn_in = nn.BatchNorm2d(c)
+        self.down = nn.Conv2d(c, b, 1, bias=False)
+        self.inner = nn.ModuleList([Block(b, gpool_c if i == 0 else 0) for i in range(2)])
+        self.bn_out = nn.BatchNorm2d(b)
+        self.up = nn.Conv2d(b, c, 1, bias=False)
+
+    def forward(self, x):
+        h = self.down(F.relu(self.bn_in(x)))
+        for blk in self.inner:
+            h = blk(h)
+        return x + self.up(F.relu(self.bn_out(h)))
+
+
 class Net(nn.Module):
     def __init__(self, cfg: NetConfig):
         super().__init__()
         self.cfg = cfg
         c, hc = cfg.channels, cfg.head_channels
         self.stem = nn.Conv2d(cfg.in_planes, c, 3, padding=1, bias=False)
+        block = NestedBottleneck if cfg.block == "nbt" else Block
         self.blocks = nn.Sequential(
             *[
-                Block(c, cfg.gpool_channels if (i + 1) % cfg.gpool_every == 0 else 0)
+                block(c, cfg.gpool_channels if (i + 1) % cfg.gpool_every == 0 else 0)
                 for i in range(cfg.blocks)
             ]
         )
