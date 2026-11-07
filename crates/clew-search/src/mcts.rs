@@ -292,10 +292,24 @@ impl Tree {
         if e.flips { -q } else { q }
     }
 
-    /// Recomputes N and Q along the current path, leaf first.
+    /// Recomputes N and Q along the current path, leaf first. A node with a
+    /// child proven won for it becomes proven won too.
     fn backup(&mut self) {
         for i in (0..self.path.len()).rev() {
             let (id, _) = self.path[i];
+            let node = &self.nodes[id as usize];
+            if node.terminal.is_none() {
+                let won = node.edges.iter().position(|e| {
+                    e.child != NONE && {
+                        let c = &self.nodes[e.child as usize];
+                        c.terminal.is_some() && (if e.flips { -c.q } else { c.q }) >= 1.0
+                    }
+                });
+                if let Some(w) = won {
+                    prove_win(&mut self.nodes[id as usize], w);
+                    continue;
+                }
+            }
             let node = &self.nodes[id as usize];
             let mut n = 1u32;
             let mut sum = node.u;
@@ -346,6 +360,14 @@ impl Tree {
             })
             .collect();
         set_priors(&mut node.edges, 1.0);
+        // An action that wins at once (the turn ends with our goal, their
+        // last rabbit gone, or them immobilized) makes the node a proven
+        // win, with no search needed: exact lookahead from the rules.
+        if let Some(i) =
+            legal.iter().position(|(_, next)| next.side != state.side && next.terminal_value() == Some(-1.0))
+        {
+            prove_win(node, i);
+        }
         self.backup();
     }
 
@@ -369,6 +391,9 @@ impl Tree {
     /// target pruning), as (action index, visits).
     pub fn policy_target(&self, cfg: &SearchConfig) -> Vec<(u16, f32)> {
         let root = self.root_node();
+        if root.terminal.is_some() {
+            return root.edges.iter().take(1).map(|e| (e.action.index() as u16, 1.0)).collect();
+        }
         let total: u32 = root.edges.iter().map(|e| e.n).sum();
         let Some(best) = (0..root.edges.len()).max_by_key(|&i| root.edges[i].n) else { return Vec::new() };
         let sqrt_total = (total.max(1) as f32).sqrt();
@@ -406,6 +431,16 @@ impl Tree {
             self.child_q(e)
         }
     }
+}
+
+/// Makes `node` a proven win through edge `i`: that edge alone remains.
+fn prove_win(node: &mut Node, i: usize) {
+    let mut e = node.edges.swap_remove(i);
+    e.prior = 1.0;
+    node.edges = vec![e];
+    node.terminal = Some(1.0);
+    node.u = 1.0;
+    node.q = 1.0;
 }
 
 /// Priors from the edges' logits at temperature `temp`.
@@ -461,6 +496,10 @@ mod tests {
         }
         let root = tree.root_node();
         assert!(root.q > 0.9, "root q {}", root.q);
+        // The goal is proven, not just likely: the root keeps only the
+        // winning first step.
+        assert_eq!(root.terminal, Some(1.0));
+        assert_eq!(root.edges.len(), 1);
         let best = root.edges.iter().max_by_key(|e| e.n).unwrap();
         // The first step of the goal: the rabbit north.
         assert_eq!(best.action, Action::Step { from: 40, dir: clew_core::Dir::N }, "{root:?}");
