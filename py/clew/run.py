@@ -118,6 +118,7 @@ def main(argv=None):
             json.dump(cfg, f, indent=2)
     tc, weights = cfg["train"], LossWeights(**cfg["loss"])
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    torch.backends.cudnn.benchmark = True
     torch.manual_seed(cfg["seed"])
     rng = np.random.default_rng(cfg["seed"])
     model = Net(NetConfig(**cfg["net"])).to(device)

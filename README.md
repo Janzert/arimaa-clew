@@ -14,17 +14,53 @@ his way back out of the labyrinth.
 
 ## Status
 
-Nothing is built yet. The plan:
+Early: the pieces of the training loop work end to end, and the first
+runs are under way. Nothing is tuned yet.
 
-- **Rules** from [`howdah-arimaa`](https://github.com/Janzert/howdah),
-  with a fast bitboard move generator checked against it.
-- **Search**: Monte-Carlo graph search over steps, pushes and pulls,
-  merging the many orders a turn's steps can come in.
-- **Training**: self-play with the methods KataGo and Leela Chess Zero
-  added after AlphaZero, each kept only if it measurably cuts the
-  compute to a given strength.
-- **Play** over [AEI](https://github.com/Janzert/AEI), so it runs in
-  Howdah and other Arimaa interfaces.
+- **`crates/clew-core`**: the rules, over a bitboard seen from the side
+  to move. A turn is a sequence of *atomic actions* (a step, a whole
+  push, a whole pull, or pass), so every search node is a state a turn
+  can pause in. The end-of-turn rules (no null turn, third repetition,
+  goal, elimination, immobilization) live in the turn state. Setup is
+  16 placement decisions. The tests check everything against
+  [`howdah-arimaa`](https://github.com/Janzert/howdah): random games move
+  by move, and the unique moves of positions from them.
+- **`crates/clew-search`**: Monte-Carlo *graph* search (KataGo's
+  formulation: the many step orders of a turn share nodes), with FPU
+  reduction, root noise and temperature, forced playouts and policy
+  target pruning, and proven wins from the rules. Self-play runs many
+  games at once with their leaves batched for one network call, playout
+  cap randomization, and a turn cap. Its records carry auxiliary targets
+  read off each game: short-term values, turns left, the opponent's next
+  action, the board some turns ahead and at the end, pieces lost and
+  how the game ended.
+- **`crates/clew-py`** and **`py/clew`**: Python bindings and the
+  PyTorch side: the network (a ResNet with global pooling and a head per
+  target), training with a growing replay window, the run loop that
+  alternates self-play and training and logs nominal network FLOPs,
+  matches between nets, and an [AEI](https://github.com/Janzert/AEI)
+  engine.
+
+## Network input (strict zero)
+
+Only the board and what the rules make part of the state: the pieces,
+the board at the start of this turn and of the two before, steps left,
+setup progress, and whether the position has occurred before. No
+features computed from the rules (frozen pieces, trap safety, threats).
+
+## Building
+
+Rust (stable) and Python 3.10 or later with PyTorch:
+
+    cargo test --release
+    cd py && pip install maturin && maturin develop --release
+
+Then:
+
+    python -m clew.run RUN_DIR --config CONFIG.json     # self-play and training
+    python -m clew.match NET_A NET_B --games 200        # nets against each other
+    python -m clew.ladder RUN_DIR                       # a run's Elo against compute
+    python -m clew.aei --net NET.pt                     # an AEI engine
 
 ## License
 

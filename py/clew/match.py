@@ -82,6 +82,7 @@ def main(argv=None):
     ap.add_argument("--records")
     args = ap.parse_args(argv)
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    torch.backends.cudnn.benchmark = True
     nets = [load(args.a, device), load(args.b, device)]
     t = time.time()
     results = play(nets, args.games, (args.visits, args.visits_b or args.visits), device, args.parallel, args.seed)
