@@ -33,6 +33,9 @@ DEFAULTS = {
         "shard_samples": 20000,
         "min_samples": 20000,
         "checkpoint_factor": 1.4,
+        # Sample by surprise weight (KataGo) and mirror half the samples.
+        "surprise": True,
+        "mirror": True,
     },
     "loss": LossWeights().to_dict(),
     "seed": 1,
@@ -175,10 +178,10 @@ def main(argv=None):
         t1 = time.time()
         terms_avg, steps = {}, 0
         if st["samples"] >= tc["min_samples"]:
-            window.load(st["samples"])
+            window.load(st["samples"], tc.get("surprise", True))
             steps = max(1, int(n * tc["reuse"] / tc["batch"]))
             for _ in range(steps):
-                batch = make_batch(window, tc["batch"], rng, device, tc["q_mix"], single)
+                batch = make_batch(window, tc["batch"], rng, device, tc["q_mix"], single, tc.get("mirror", True))
                 _, terms = train_step(model, opt, batch, weights)
                 for k, v in terms.items():
                     terms_avg[k] = terms_avg.get(k, 0.0) + v / steps

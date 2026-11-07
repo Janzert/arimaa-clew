@@ -75,7 +75,7 @@ class Window:
         self.dir = shard_dir
         self.cache = {}
 
-    def load(self, total_samples):
+    def load(self, total_samples, surprise=True):
         files = sorted(glob.glob(os.path.join(self.dir, "*.npz")))
         want = window_size(total_samples)
         chosen, n = [], 0
@@ -93,7 +93,8 @@ class Window:
         self.data = _concat([self.cache[f] for f in reversed(chosen)]) if chosen else None
         self.size = n
         if self.data is not None:
-            w = self.data["weight"].astype(np.float64)
+            # Surprise weighting (KataGo), or uniform sampling.
+            w = self.data["weight"].astype(np.float64) if surprise else np.ones(n)
             self.probs = w / w.sum()
         return self.size
 
@@ -109,12 +110,12 @@ def unpack_board(words, mirror_mask):
     return classes
 
 
-def make_batch(window, batch_size, rng, device, q_mix=0.5, single=False):
+def make_batch(window, batch_size, rng, device, q_mix=0.5, single=False, mirror_aug=True):
     d = window.data
     idx = rng.choice(window.size, size=batch_size, p=window.probs)
     meta = d["meta"][idx]
     setup = meta[:, 1] != 255
-    mir = (rng.random(batch_size) < 0.5) & ~setup
+    mir = (rng.random(batch_size) < (0.5 if mirror_aug else 0.0)) & ~setup
     x = encode_states(d["boards"][idx], meta, d["turn"][idx], mir, single)
     pidx = d["policy_idx"][idx].astype(np.int64)
     pval = d["policy_p"][idx]
