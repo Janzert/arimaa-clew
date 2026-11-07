@@ -184,6 +184,7 @@ impl Slot {
                     self.game.advance(a, next);
                     continue;
                 }
+                self.tree.no_proofs = !cfg.search.prove_wins;
                 self.tree.set_root(state, &self.game.reps, cfg.search.max_nodes);
                 let full = self.rng.uniform() < cfg.full_fraction;
                 let budget = if full { cfg.full_visits } else { cfg.fast_visits };

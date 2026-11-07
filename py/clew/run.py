@@ -125,7 +125,7 @@ def main(argv=None):
         cfg = DEFAULTS
         if args.config:
             with open(args.config) as f:
-                cfg = merge(DEFAULTS, json.load(f))
+                cfg = merge(DEFAULTS, {k: v for k, v in json.load(f).items() if not k.startswith("_")})
         with open(cfg_path, "w") as f:
             json.dump(cfg, f, indent=2)
     tc, weights = cfg["train"], LossWeights(**cfg["loss"])
@@ -147,7 +147,7 @@ def main(argv=None):
         st = saved["st"]
         log(f"resumed at generation {st['generation']}")
     log(f"net {cfg['net']}: {infer_flops / 1e6:.1f} MFLOP per evaluation, {train_flops / 1e6:.1f} per training forward")
-    spc = dict(cfg["selfplay"])
+    spc = {k: v for k, v in cfg["selfplay"].items() if not k.startswith("_")}
     half = max(1, spc.pop("games") // 2)
     sps = [SelfPlay(games=half, seed=cfg["seed"] * 1000 + st["generation"] * 2 + g, **spc) for g in (0, 1)]
     window = Window(os.path.join(args.run_dir, "shards"))

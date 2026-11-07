@@ -146,7 +146,7 @@ impl SelfPlay {
         temp_start = 0.8, temp_end = 0.2, temp_halflife = 8.0, temp_setup = 1.0, random_mirror = true,
         c_puct = 1.1, fpu_reduction = 0.2, root_fpu_reduction = 0.0, dirichlet_total_alpha = 10.0,
         noise_fraction = 0.25, root_policy_temp = 1.1, forced_k = 2.0, max_nodes = 5000,
-        gumbel = false, gumbel_m = 16, c_visit = 50.0, c_scale = 0.1, seed = 1,
+        gumbel = false, gumbel_m = 16, c_visit = 50.0, c_scale = 0.1, prove_wins = true, seed = 1,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -173,6 +173,7 @@ impl SelfPlay {
         gumbel_m: usize,
         c_visit: f32,
         c_scale: f32,
+        prove_wins: bool,
         seed: u64,
     ) -> SelfPlay {
         let search = SearchConfig {
@@ -188,6 +189,7 @@ impl SelfPlay {
             gumbel_m,
             c_visit,
             c_scale,
+            prove_wins,
         };
         let cfg = SelfPlayConfig {
             games,

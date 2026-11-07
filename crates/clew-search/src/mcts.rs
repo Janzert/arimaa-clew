@@ -40,6 +40,8 @@ pub struct SearchConfig {
     /// completed-Q rule below it, and the completed-Q policy target.
     pub gumbel: bool,
     pub gumbel_m: usize,
+    /// Prove immediate wins at expansion (exact lookahead from the rules).
+    pub prove_wins: bool,
     pub c_visit: f32,
     pub c_scale: f32,
 }
@@ -57,6 +59,7 @@ impl Default for SearchConfig {
             max_nodes: 5_000,
             gumbel: false,
             gumbel_m: 16,
+            prove_wins: true,
             c_visit: 50.0,
             c_scale: 0.1,
         }
@@ -124,6 +127,8 @@ pub struct Tree {
     pub forced: bool,
     /// The root's Gumbel state, in Gumbel mode.
     gumbel: Option<GumbelRoot>,
+    /// Don't prove wins at expansion (for the plain-AlphaZero baseline).
+    pub no_proofs: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -491,7 +496,7 @@ impl Tree {
         for i in (0..self.path.len()).rev() {
             let (id, _) = self.path[i];
             let node = &self.nodes[id as usize];
-            if node.terminal.is_none() {
+            if node.terminal.is_none() && !self.no_proofs {
                 let won = node.edges.iter().position(|e| {
                     e.child != NONE && {
                         let c = &self.nodes[e.child as usize];
@@ -556,8 +561,10 @@ impl Tree {
         // An action that wins at once (the turn ends with our goal, their
         // last rabbit gone, or them immobilized) makes the node a proven
         // win, with no search needed: exact lookahead from the rules.
-        if let Some(i) =
-            legal.iter().position(|(_, next)| next.side != state.side && next.terminal_value() == Some(-1.0))
+        let proofs = !self.no_proofs;
+        if let Some(i) = legal
+            .iter()
+            .position(|(_, next)| proofs && next.side != state.side && next.terminal_value() == Some(-1.0))
         {
             prove_win(node, i);
         }

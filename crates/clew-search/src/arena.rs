@@ -193,6 +193,7 @@ impl Arena {
                     slot.game.advance(a, next);
                     continue;
                 }
+                slot.trees[p].no_proofs = !self.cfg.search.prove_wins;
                 slot.trees[p].set_root(state, &slot.game.reps, self.cfg.search.max_nodes);
                 slot.decision = Some((0, self.cfg.visits[p], false));
                 continue;

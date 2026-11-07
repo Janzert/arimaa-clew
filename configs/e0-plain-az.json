@@ -1,0 +1,11 @@
+{
+  "_comment": "E0: plain AlphaZero on Clew's atomic actions. Fixed visits on every move, Dirichlet noise and visit-count temperature, PUCT without FPU reduction, forced playouts or a root temperature, no proven wins, value target z only, policy and value heads only.",
+  "net": {"blocks": 6, "channels": 64},
+  "selfplay": {
+    "games": 768, "full_visits": 80, "fast_visits": 80, "full_fraction": 1.0, "turn_cap": 300, "max_nodes": 3000,
+    "fpu_reduction": 0.0, "root_policy_temp": 1.0, "forced_k": 0.0, "prove_wins": false
+  },
+  "train": {"shard_samples": 20000, "min_samples": 20000, "lr": 0.01, "reuse": 4.0, "q_mix": 0.0},
+  "loss": {"soft_policy": 0.0, "opp_policy": 0.0, "stv": 0.0, "turns_left": 0.0, "reason": 0.0, "losses": 0.0,
+           "future": 0.0, "final": 0.0}
+}

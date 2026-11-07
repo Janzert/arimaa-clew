@@ -1,0 +1,6 @@
+{
+  "_comment": "E2 arm: the default recipe with Gumbel search at about 16 simulations a decision (half full at 24, half fast at 8), run r002.",
+  "net": {"blocks": 6, "channels": 64},
+  "selfplay": {"games": 768, "full_visits": 24, "fast_visits": 8, "full_fraction": 0.5, "turn_cap": 300, "max_nodes": 3000, "gumbel": true},
+  "train": {"shard_samples": 20000, "min_samples": 20000, "lr": 0.01, "reuse": 4.0}
+}
