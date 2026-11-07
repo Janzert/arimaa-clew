@@ -4,7 +4,7 @@
 
 Options over AEI (``setoption name X value Y``): ``visits`` (playouts per
 decision), ``setup_visits``, ``batch`` (positions per network call, with
-virtual loss; 16 by default), and the standard time-control options, which
+virtual loss; 32 by default), and the standard time-control options, which
 cap each turn's search by time. Searches run to completion; ``stop`` and
 pondering are accepted and ignored.
 """
@@ -35,7 +35,7 @@ class Aei:
         self.engine = Engine()
         self.visits = visits
         self.setup_visits = setup_visits
-        self.batch = 16
+        self.batch = 32
         self.tc = {}
 
     def evaluate(self, x):
