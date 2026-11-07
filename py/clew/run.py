@@ -158,8 +158,8 @@ def main(argv=None):
     ledger = open(os.path.join(args.run_dir, "ledger.jsonl"), "a")
     while True:
         t0 = time.time()
-        evals0 = sum(sp.stats()["evals"] for sp in sps)
-        games0 = sum(sp.stats()["games"] for sp in sps)
+        before = combined_stats(sps)
+        evals0, games0 = before["evals"], before["games"]
         recs = generate(sps, model, device, tc["shard_samples"], graphs)
         stats = combined_stats(sps)
         n = len(recs["z"])
@@ -198,15 +198,16 @@ def main(argv=None):
             "selfplay_s": t1 - t0,
             "train_s": t2 - t1,
             "evals_per_s": evals / max(t1 - t0, 1e-9),
-            "results": stats["results"],
-            "mean_turns": stats["turns"] / max(1, stats["games"]),
+            "results": [a - b for a, b in zip(stats["results"], before["results"])],
+            "mean_turns": (stats["turns"] - before["turns"]) / game_n,
             "games_this_gen": game_n,
             "loss": terms_avg,
         }
         ledger.write(json.dumps(entry) + "\n")
         ledger.flush()
         lt = " ".join(f"{k}={v:.3f}" for k, v in terms_avg.items())
-        log(f"gen {st['generation']}: {n} samples, {game_n} games, {entry['evals_per_s']:.0f} evals/s, "
+        log(f"gen {st['generation']}: {n} samples, {game_n} games ({entry['mean_turns']:.0f} turns, "
+            f"results {entry['results']}), {entry['evals_per_s']:.0f} evals/s, "
             f"{total:.3e} FLOP, self-play {t1 - t0:.0f}s, train {steps} steps {t2 - t1:.0f}s; {lt}")
         torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "st": st, "cfg": cfg}, state_path + ".tmp")
         os.replace(state_path + ".tmp", state_path)
