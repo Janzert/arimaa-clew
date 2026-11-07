@@ -97,11 +97,17 @@ def test_single_step_records_encode_with_their_pending_squares(tmp_path):
     n = len(r["z"])
     x = clew.encode_states(r["boards"], r["meta"], r["turn"], np.zeros(n, bool), True)
     assert x.shape == (n, clew.NUM_PLANES_SINGLE, 8, 8)
-    pending = r["meta"][:, 5] != 255
-    assert pending.any(), "no record mid-push"
-    for i in np.nonzero(pending)[0][:20]:
-        sq = int(r["meta"][i, 5])
-        assert x[i, 56].reshape(64)[sq] == 1.0
+    # Records mid-pull (a push's finish is usually forced, so seldom
+    # recorded): the pull plane marks the square.
+    checked = 0
+    for col, plane in ((5, 56), (6, 57)):
+        pending = r["meta"][:, col] != 255
+        for i in np.nonzero(pending)[0][:20]:
+            sq = int(r["meta"][i, col])
+            assert x[i, plane].reshape(64)[sq] == 1.0
+            assert x[i, plane].sum() == 1.0
+            checked += 1
+    assert checked > 0, "no record mid-push or mid-pull"
     # Single-step nets take the extra planes.
     net = Net(NetConfig(blocks=1, channels=8, in_planes=clew.NUM_PLANES_SINGLE)).eval()
     p, v = net(torch.from_numpy(x[:4]))
