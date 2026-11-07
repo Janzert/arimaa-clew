@@ -47,6 +47,8 @@ pub struct SelfPlayConfig {
     pub random_mirror: bool,
     /// Single-step actions (experiment E3) instead of atomic ones.
     pub single: bool,
+    /// Rules-derived input features (experiment E10, outside strict zero).
+    pub features: bool,
     pub seed: u64,
 }
 
@@ -68,6 +70,7 @@ impl Default for SelfPlayConfig {
             gumbel_midturn_noise: 0.25,
             random_mirror: true,
             single: false,
+            features: false,
             seed: 1,
         }
     }
@@ -135,10 +138,11 @@ fn repeated_flag(game: &Game, state: &State) -> bool {
 }
 
 impl Slot {
-    fn new(turn_cap: u32, cap_score: bool, single: bool, seed: u64) -> Slot {
-        let mut game = Game::new(turn_cap);
-        game.cap_score = cap_score;
-        game.set_single(single);
+    fn new(cfg: &SelfPlayConfig, seed: u64) -> Slot {
+        let mut game = Game::new(cfg.turn_cap);
+        game.cap_score = cfg.cap_score;
+        game.set_single(cfg.single);
+        game.set_features(cfg.features);
         Slot {
             game,
             tree: Tree::new(),
@@ -149,7 +153,7 @@ impl Slot {
             played: Vec::new(),
             turn_boards: Vec::new(),
             mirror: false,
-            input: vec![0.0; planes(single) * 64],
+            input: vec![0.0; input_planes(cfg) * 64],
             waiting: false,
             records: Vec::new(),
             stats: Stats::default(),
@@ -313,7 +317,7 @@ impl Slot {
 
     fn finish_game(&mut self, cfg: &SelfPlayConfig) {
         let seed = self.rng.next_u64();
-        let mut done = std::mem::replace(self, Slot::new(cfg.turn_cap, cfg.cap_score, cfg.single, seed));
+        let mut done = std::mem::replace(self, Slot::new(cfg, seed));
         self.records = std::mem::take(&mut done.records);
         self.stats = done.stats;
         let outcome = done.game.state.outcome.unwrap();
@@ -352,9 +356,7 @@ pub struct SelfPlay {
 impl SelfPlay {
     pub fn new(cfg: SelfPlayConfig) -> SelfPlay {
         let mut rng = Rng::new(cfg.seed);
-        let slots = (0..cfg.games)
-            .map(|_| Slot::new(cfg.turn_cap, cfg.cap_score, cfg.single, rng.next_u64()))
-            .collect();
+        let slots = (0..cfg.games).map(|_| Slot::new(&cfg, rng.next_u64())).collect();
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
         SelfPlay {
             cfg,
@@ -421,7 +423,7 @@ impl SelfPlay {
 
     /// Input planes per position.
     pub fn planes(&self) -> usize {
-        planes(self.cfg.single)
+        input_planes(&self.cfg)
     }
 
     /// The network's outputs for the batch: policy logits (batch ×
@@ -453,6 +455,11 @@ impl SelfPlay {
     pub fn take_records(&mut self) -> Vec<Record> {
         std::mem::take(&mut self.records)
     }
+}
+
+/// Input planes for a configuration's positions.
+pub fn input_planes(cfg: &SelfPlayConfig) -> usize {
+    planes(cfg.single) + if cfg.features { clew_core::encode::FEATURE_PLANES } else { 0 }
 }
 
 /// `table[a]` is the index of action `a` mirrored east to west.

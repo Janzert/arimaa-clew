@@ -75,6 +75,12 @@ impl Game {
         self.current_start.single = single;
     }
 
+    /// Adds the rules-derived input features (experiment E10).
+    pub fn set_features(&mut self, features: bool) {
+        self.state.features = features;
+        self.current_start.features = features;
+    }
+
     pub fn legal_actions(&self) -> Vec<(Action, State)> {
         self.state.legal_actions(&self.reps)
     }

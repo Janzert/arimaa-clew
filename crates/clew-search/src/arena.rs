@@ -24,6 +24,8 @@ pub struct ArenaConfig {
     pub search: SearchConfig,
     /// Each player's action space: single steps (E3) or atomic actions.
     pub single: [bool; 2],
+    /// Each player's input: with rules-derived features (E10) or not.
+    pub features: [bool; 2],
     pub seed: u64,
 }
 
@@ -120,12 +122,14 @@ impl Arena {
             }
         }
         for p in 0..2 {
-            let size = planes(self.cfg.single[p]) * 64;
+            let feats = if self.cfg.features[p] { clew_core::encode::FEATURE_PLANES } else { 0 };
+            let size = (planes(self.cfg.single[p]) + feats) * 64;
             self.inputs[p].resize(self.batches[p].len() * size, 0.0);
             for (b, &i) in self.batches[p].iter().enumerate() {
                 let slot = self.slots[i].as_mut().unwrap();
                 let tree = &slot.trees[p];
-                let state = tree.nodes[tree.pending_node() as usize].state;
+                let mut state = tree.nodes[tree.pending_node() as usize].state;
+                state.features = self.cfg.features[p];
                 let rep = repeated_flag(&slot.game, &state);
                 slot.mirror = !state.is_setup() && self.rng.below(2) == 1;
                 encode(&state, rep, slot.mirror, &mut self.inputs[p][b * size..(b + 1) * size]);

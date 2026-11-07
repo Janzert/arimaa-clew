@@ -27,11 +27,25 @@ class NetConfig:
     gpool_channels: int = 16
     head_channels: int = 32
     value_hidden: int = 64
-    # Input planes: 56, or 58 for single-step mode (experiment E3).
+    # Input planes: 56, or 58 for single-step mode (experiment E3), plus 6
+    # with the rules-derived features (experiment E10).
     in_planes: int = NUM_PLANES
 
     def to_dict(self):
         return asdict(self)
+
+
+def input_mode(in_planes):
+    """(single steps, features) for a net's number of input planes."""
+    from . import FEATURE_PLANES, NUM_PLANES_SINGLE
+
+    modes = {
+        NUM_PLANES: (False, False),
+        NUM_PLANES_SINGLE: (True, False),
+        NUM_PLANES + FEATURE_PLANES: (False, True),
+        NUM_PLANES_SINGLE + FEATURE_PLANES: (True, True),
+    }
+    return modes[in_planes]
 
 
 class GlobalPool(nn.Module):

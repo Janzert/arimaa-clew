@@ -26,6 +26,8 @@ pub struct Engine {
     rng: Rng,
     /// Search single steps (for nets trained that way, experiment E3).
     single: bool,
+    /// Give the net the rules-derived features (experiment E10).
+    features: bool,
 }
 
 fn err(e: impl std::fmt::Display) -> PyErr {
@@ -50,7 +52,12 @@ impl Engine {
             cfg: SearchConfig::default(),
             rng: Rng::new(seed),
             single: false,
+            features: false,
         }
+    }
+
+    fn set_features(&mut self, features: bool) {
+        self.features = features;
     }
 
     fn set_single(&mut self, single: bool) {
@@ -180,10 +187,12 @@ impl Engine {
                     continue;
                 }
                 let k = leaves.len();
-                let size = clew_core::encode::planes(self.single) * 64;
+                let feats = if self.features { clew_core::encode::FEATURE_PLANES } else { 0 };
+                let size = (clew_core::encode::planes(self.single) + feats) * 64;
                 input.resize(k * size, 0.0);
                 for (j, &id) in leaves.iter().enumerate() {
-                    let s = self.tree.nodes[id as usize].state;
+                    let mut s = self.tree.nodes[id as usize].state;
+                    s.features = self.features;
                     let rep = !s.is_setup()
                         && reps.count(repetition_key(&s.start, s.side))
                             >= if s.turn == start.turn { 2 } else { 1 };

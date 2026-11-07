@@ -112,3 +112,13 @@ def test_single_step_records_encode_with_their_pending_squares(tmp_path):
     net = Net(NetConfig(blocks=1, channels=8, in_planes=clew.NUM_PLANES_SINGLE)).eval()
     p, v = net(torch.from_numpy(x[:4]))
     assert p.shape == (4, clew.NUM_ACTIONS)
+
+
+def test_feature_planes_through_the_pipeline():
+    sp = clew.SelfPlay(games=2, full_visits=8, fast_visits=4, turn_cap=40, seed=8, features=True)
+    x = sp.fill_batch()
+    assert x.shape[1] == clew.NUM_PLANES + clew.FEATURE_PLANES
+    from clew.model import input_mode
+
+    assert input_mode(clew.NUM_PLANES + clew.FEATURE_PLANES) == (False, True)
+    assert input_mode(clew.NUM_PLANES_SINGLE) == (True, False)

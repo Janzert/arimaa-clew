@@ -84,6 +84,9 @@ pub struct State {
     /// pull in progress allows kept in the fields below. Off: atomic
     /// actions (a push or pull is one action).
     pub single: bool,
+    /// Rules-derived input features (experiment E10, outside strict zero):
+    /// six more input planes. Only the encoder reads it.
+    pub features: bool,
     /// Single-step mode: a push begun (the enemy left `push_to`), which one
     /// of our pieces stronger than kind `push_kind` must finish next.
     pub push_to: u8,
@@ -122,6 +125,7 @@ impl State {
             turn: 0,
             outcome: None,
             single: false,
+            features: false,
             push_to: NO_SQ,
             push_kind: 0,
             pull_from: NO_SQ,
@@ -148,6 +152,7 @@ impl State {
             turn: 0,
             outcome: None,
             single: false,
+            features: false,
             push_to: NO_SQ,
             push_kind: 0,
             pull_from: NO_SQ,

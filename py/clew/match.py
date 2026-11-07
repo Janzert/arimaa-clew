@@ -13,9 +13,9 @@ import time
 
 import torch
 
-from . import NUM_ACTIONS, NUM_PLANES_SINGLE, Arena
+from . import NUM_ACTIONS, Arena
 from . import devflops
-from .model import Net, NetConfig, count_flops
+from .model import Net, NetConfig, count_flops, input_mode
 
 
 class Uniform:
@@ -41,15 +41,21 @@ def elo(score):
     return -400 * math.log10(1 / score - 1)
 
 
+def mode(net):
+    """(single steps, features) a net was trained with."""
+    cfg = getattr(net, "cfg", None)
+    return input_mode(cfg.in_planes) if cfg is not None else (False, False)
+
+
 def is_single(net):
     """Whether a net was trained on single-step actions (experiment E3)."""
-    cfg = getattr(net, "cfg", None)
-    return cfg is not None and cfg.in_planes == NUM_PLANES_SINGLE
+    return mode(net)[0]
 
 
 def play(nets, games, visits, device, parallel=128, seed=1, turn_cap=300, gumbel=False):
     arena = Arena(games, visits[0], visits[1], parallel=parallel, turn_cap=turn_cap, gumbel=gumbel,
-                  single0=is_single(nets[0]), single1=is_single(nets[1]), seed=seed)
+                  single0=mode(nets[0])[0], single1=mode(nets[1])[0],
+                  features0=mode(nets[0])[1], features1=mode(nets[1])[1], seed=seed)
     results = []
     evals = [0, 0]
     with torch.inference_mode():

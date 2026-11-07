@@ -16,7 +16,7 @@ import torch
 
 from . import Engine
 from . import devflops
-from .match import is_single, load
+from .match import load, mode
 from .model import Net, count_flops
 
 TIME_OPTIONS = {
@@ -35,7 +35,9 @@ class Aei:
         self.device = device
         self.net = load(net, device)
         self.engine = Engine()
-        self.engine.set_single(is_single(self.net))
+        single, features = mode(self.net)
+        self.engine.set_single(single)
+        self.engine.set_features(features)
         self.visits = visits
         self.setup_visits = setup_visits
         self.batch = 32

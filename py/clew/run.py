@@ -17,7 +17,7 @@ import time
 import numpy as np
 import torch
 
-from . import NUM_ACTIONS, NUM_PLANES_SINGLE, SelfPlay
+from . import FEATURE_PLANES, NUM_ACTIONS, NUM_PLANES, NUM_PLANES_SINGLE, SelfPlay
 
 PASS_INDEX = NUM_ACTIONS - 1
 from .data import FIELDS, Window, _concat, make_batch, save_shard
@@ -150,8 +150,8 @@ def main(argv=None):
     torch.manual_seed(cfg["seed"])
     rng = np.random.default_rng(cfg["seed"])
     single = bool(cfg["selfplay"].get("single", False))
-    if single:
-        cfg["net"]["in_planes"] = NUM_PLANES_SINGLE
+    features = bool(cfg["selfplay"].get("features", False))
+    cfg["net"]["in_planes"] = (NUM_PLANES_SINGLE if single else NUM_PLANES) + (FEATURE_PLANES if features else 0)
     model = Net(NetConfig(**cfg["net"])).to(device)
     opt = make_optimizer(model, tc["lr"])
     infer_flops = count_flops(model, aux=False)
@@ -195,7 +195,8 @@ def main(argv=None):
             window.load(st["samples"], tc.get("surprise", True))
             steps = max(1, int(n * tc["reuse"] / tc["batch"]))
             for _ in range(steps):
-                batch = make_batch(window, tc["batch"], rng, device, tc["q_mix"], single, tc.get("mirror", True))
+                batch = make_batch(window, tc["batch"], rng, device, tc["q_mix"], single, tc.get("mirror", True),
+                                   features)
                 _, terms = train_step(model, opt, batch, weights)
                 for k, v in terms.items():
                     terms_avg[k] = terms_avg.get(k, 0.0) + v / steps

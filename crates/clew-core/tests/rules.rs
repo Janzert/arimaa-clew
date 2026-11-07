@@ -160,3 +160,27 @@ fn the_score_rule_decides_a_capped_game() {
         assert_eq!(o.winner, winner);
     }
 }
+
+#[test]
+fn feature_planes_mark_frozen_pieces_guards_and_captures() {
+    // Gold elephant d4 beside a silver cat on c3's trap side: the cat on
+    // c4 can be pushed onto c3 (no silver guard) and captured.
+    let board = short([
+        "      rr", "        ", "        ", "        ", "  cE    ", "        ", "        ", "RR      ",
+    ]);
+    let pos = Position::from_short_string(Color::Gold, &board).unwrap();
+    let s = State { features: true, ..State::at_turn_start(from_position(&pos), Color::Gold) };
+    let n = clew_core::encode::state_planes(&s);
+    assert_eq!(n, clew_core::encode::NUM_PLANES + clew_core::encode::FEATURE_PLANES);
+    let mut x = vec![0.0; n * 64];
+    encode(&s, false, false, &mut x);
+    let base = clew_core::encode::NUM_PLANES;
+    let plane = |p: usize| &x[(base + p) * 64..(base + p + 1) * 64];
+    // The cat on c4 (square 26) is frozen by the elephant.
+    assert_eq!(plane(1)[26], 1.0);
+    assert_eq!(plane(0).iter().sum::<f32>(), 0.0);
+    // Trap c3 (18): one gold guard? d4 isn't next to c3; c4 is silver's.
+    assert_eq!(plane(3)[18], 0.25);
+    // The cat can be captured by a push onto c3.
+    assert_eq!(plane(4)[26], 1.0);
+}
