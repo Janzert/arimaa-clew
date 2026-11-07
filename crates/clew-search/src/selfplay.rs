@@ -156,8 +156,14 @@ impl Slot {
         }
     }
 
-    fn tree_root_q_or(&self, default: f32) -> f32 {
-        if self.tree.root == crate::mcts::NONE { default } else { self.tree.root_node().q }
+    /// The last search's root value, seen from `side` (for forced moves,
+    /// which get no search of their own).
+    fn last_q_for(&self, side: howdah_arimaa::Color) -> f32 {
+        if self.tree.root == crate::mcts::NONE {
+            return 0.0;
+        }
+        let root = self.tree.root_node();
+        if root.state.side == side { root.q } else { -root.q }
     }
 
     fn temperature(cfg: &SelfPlayConfig, state: &State) -> f64 {
@@ -196,7 +202,7 @@ impl Slot {
                     // Forced: no search, no record.
                     let (a, next) = legal[0];
                     self.played.push((a.index() as u16, state.side, state.turn));
-                    self.root_qs.push((self.tree_root_q_or(0.0), state.side));
+                    self.root_qs.push((self.last_q_for(state.side), state.side));
                     self.game.advance(a, next);
                     continue;
                 }
