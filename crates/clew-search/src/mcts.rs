@@ -47,7 +47,7 @@ impl Default for SearchConfig {
             noise_fraction: 0.25,
             root_policy_temp: 1.1,
             forced_k: 2.0,
-            max_nodes: 20_000,
+            max_nodes: 5_000,
         }
     }
 }

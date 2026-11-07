@@ -5,6 +5,8 @@ training are PyTorch (``clew.model``, ``clew.train``).
 """
 
 from ._core import (  # noqa: F401
+    Arena,
+    Engine,
     MOVE_PLANES,
     NUM_ACTIONS,
     NUM_PLANES,

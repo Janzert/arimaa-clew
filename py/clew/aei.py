@@ -1,0 +1,121 @@
+"""Clew as an AEI engine.
+
+    python -m clew.aei --net NET.pt [--visits 400] [--device cuda]
+
+Options over AEI (``setoption name X value Y``): ``visits`` (playouts per
+decision), ``setup_visits``, and the standard time-control options, which
+cap each turn's search by time. Searches run to completion; ``stop`` and
+pondering are accepted and ignored.
+"""
+
+import argparse
+import sys
+
+import torch
+
+from . import Engine
+from .match import load
+
+TIME_OPTIONS = {
+    "tcmove", "tcreserve", "tcpercent", "tcmax", "tctotal", "tcturns", "tcturntime",
+    "greserve", "sreserve", "gused", "sused", "lastmoveused", "moveused",
+}
+
+
+def say(line):
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+
+
+class Aei:
+    def __init__(self, net, device, visits, setup_visits):
+        self.device = device
+        self.net = load(net, device)
+        self.engine = Engine()
+        self.visits = visits
+        self.setup_visits = setup_visits
+        self.tc = {}
+
+    def evaluate(self, x):
+        with torch.inference_mode():
+            p, v = self.net(torch.from_numpy(x).to(self.device))
+            return p[0].float().cpu().numpy(), float(torch.tanh(v[0]))
+
+    def turn_seconds(self):
+        """Time for this turn from the time control, or 0 for none."""
+        move = self.tc.get("tcmove", 0.0)
+        if move <= 0:
+            return 0.0
+        side = self.engine.side_to_move()
+        reserve = self.tc.get("greserve" if side == "g" else "sreserve", self.tc.get("tcreserve", 0.0))
+        used = self.tc.get("moveused", 0.0)
+        budget = move * 0.85 + reserve * 0.05 - used
+        turntime = self.tc.get("tcturntime", 0.0)
+        if turntime > 0:
+            budget = min(budget, turntime * 0.85)
+        return max(budget - 0.3, 0.1)
+
+    def go(self):
+        move, q, playouts = self.engine.search_turn(
+            self.evaluate, self.visits, self.turn_seconds(), self.setup_visits
+        )
+        say(f"info score {int(round(q * 1000))}")
+        say(f"log playouts {playouts}, value {q:+.3f}")
+        say(f"bestmove {move}")
+
+    def run(self):
+        for line in sys.stdin:
+            parts = line.strip().split()
+            if not parts:
+                continue
+            cmd, args = parts[0], parts[1:]
+            try:
+                if cmd == "aei":
+                    say("protocol-version 1")
+                    say("id name Clew")
+                    say("id author Brian Haskin Jr.")
+                    say("id version 0.1.0")
+                    say("aeiok")
+                elif cmd == "isready":
+                    say("readyok")
+                elif cmd == "newgame":
+                    self.engine.new_game()
+                elif cmd == "setposition":
+                    self.engine.set_position(args[0], " ".join(args[1:]))
+                elif cmd == "setoption":
+                    name = args[1] if len(args) > 1 else ""
+                    value = args[3] if len(args) > 3 else ""
+                    if name == "visits":
+                        self.visits = int(value)
+                    elif name == "setup_visits":
+                        self.setup_visits = int(value)
+                    elif name in TIME_OPTIONS:
+                        self.tc[name] = float(value or 0)
+                elif cmd == "makemove":
+                    self.engine.make_move(" ".join(args))
+                elif cmd == "go":
+                    if args and args[0] == "ponder":
+                        continue
+                    self.go()
+                elif cmd == "stop":
+                    pass
+                elif cmd == "quit":
+                    return
+                else:
+                    say(f"log Warning: unknown command {cmd}")
+            except Exception as e:  # report and keep going; the controller decides
+                say(f"log Error: {cmd}: {e}")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--net", required=True)
+    ap.add_argument("--visits", type=int, default=400)
+    ap.add_argument("--setup-visits", type=int, default=64)
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    args = ap.parse_args(argv)
+    Aei(args.net, args.device, args.visits, args.setup_visits).run()
+
+
+if __name__ == "__main__":
+    main()

@@ -19,6 +19,8 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+mod engine;
+
 /// Meta columns: steps left, setup placements (255 when moving), repeated,
 /// side (0 gold, 1 silver), reason.
 const META: usize = 8;
@@ -143,7 +145,7 @@ impl SelfPlay {
         games = 256, full_visits = 400, fast_visits = 80, full_fraction = 0.25, turn_cap = 300,
         temp_start = 0.8, temp_end = 0.2, temp_halflife = 8.0, temp_setup = 1.0, random_mirror = true,
         c_puct = 1.1, fpu_reduction = 0.2, root_fpu_reduction = 0.0, dirichlet_total_alpha = 10.0,
-        noise_fraction = 0.25, root_policy_temp = 1.1, forced_k = 2.0, max_nodes = 20000, seed = 1,
+        noise_fraction = 0.25, root_policy_temp = 1.1, forced_k = 2.0, max_nodes = 5000, seed = 1,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -239,6 +241,78 @@ impl SelfPlay {
     }
 }
 
+/// Games between two nets with fixed visits per decision; see
+/// clew_search::arena.
+#[pyclass(unsendable)]
+struct Arena {
+    inner: clew_search::arena::Arena,
+}
+
+#[pymethods]
+impl Arena {
+    #[new]
+    #[pyo3(signature = (games, visits0, visits1, parallel = 128, turn_cap = 300, setup_temp = 1.0, seed = 1))]
+    fn new(
+        games: usize,
+        visits0: u32,
+        visits1: u32,
+        parallel: usize,
+        turn_cap: u32,
+        setup_temp: f64,
+        seed: u64,
+    ) -> Arena {
+        let cfg = clew_search::arena::ArenaConfig {
+            parallel,
+            games,
+            visits: [visits0, visits1],
+            turn_cap,
+            setup_temp,
+            search: SearchConfig::default(),
+            seed,
+        };
+        Arena { inner: clew_search::arena::Arena::new(cfg) }
+    }
+
+    fn done(&self) -> bool {
+        self.inner.done()
+    }
+
+    /// Advances the games; returns the batch sizes for players 0 and 1.
+    fn fill_batches(&mut self, py: Python<'_>) -> (usize, usize) {
+        let [a, b] = py.detach(|| self.inner.fill_batches());
+        (a, b)
+    }
+
+    /// Player `player`'s input planes, float32 (batch, planes, 8, 8).
+    fn inputs<'py>(&self, py: Python<'py>, player: usize) -> PyResult<Bound<'py, PyAny>> {
+        let v = self.inner.inputs(player).to_vec();
+        let n = v.len() / INPUT_SIZE;
+        Ok(PyArray1::from_vec(py, v).reshape([n, NUM_PLANES, 8, 8])?.into_any())
+    }
+
+    fn submit(
+        &mut self,
+        player: usize,
+        logits: PyReadonlyArray2<f32>,
+        values: PyReadonlyArray1<f32>,
+    ) -> PyResult<()> {
+        let l = logits.as_slice().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let v = values.as_slice().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        self.inner.submit(player, l, v);
+        Ok(())
+    }
+
+    /// Finished games as (index, gold player, winner player or None,
+    /// reason, turns, record).
+    fn take_results(&mut self) -> Vec<(usize, usize, Option<usize>, String, u32, String)> {
+        self.inner
+            .take_results()
+            .into_iter()
+            .map(|r| (r.index, r.gold, r.winner, format!("{:?}", r.reason), r.turns, r.record))
+            .collect()
+    }
+}
+
 /// Input planes for stored states: boards uint64 (n, 4, 12), meta uint8
 /// (n, 8), turn uint32 (n,), mirror bool (n,). Returns float32 (n, planes,
 /// 8, 8).
@@ -285,6 +359,8 @@ fn describe_action(i: usize) -> PyResult<String> {
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SelfPlay>()?;
+    m.add_class::<Arena>()?;
+    m.add_class::<engine::Engine>()?;
     m.add_function(wrap_pyfunction!(encode_states, m)?)?;
     m.add_function(wrap_pyfunction!(mirror_table, m)?)?;
     m.add_function(wrap_pyfunction!(describe_action, m)?)?;

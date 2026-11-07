@@ -6,6 +6,7 @@
 
 #![allow(clippy::needless_range_loop)]
 
+pub mod arena;
 pub mod mcts;
 pub mod record;
 pub mod rng;

@@ -50,22 +50,43 @@ def log(msg):
     print(time.strftime("%H:%M:%S"), msg, flush=True)
 
 
-def generate(sp, model, device, want):
-    """Plays until `want` records have come out; returns them merged."""
+def generate(sps, model, device, want):
+    """Plays until `want` records have come out; returns them merged.
+
+    `sps` is two SelfPlay groups: while the GPU evaluates one group's batch
+    (CUDA runs asynchronously), the CPU advances the other's games."""
     parts, n = [], 0
     model.eval()
+    inflight = [None, None]
     with torch.inference_mode():
         while n < want:
-            x = sp.fill_batch()
-            if len(x) == 0:
-                continue
-            p, v = model(torch.from_numpy(x).to(device))
-            sp.submit(p.float().cpu().numpy(), torch.tanh(v).float().cpu().numpy())
-            recs = sp.take_records()
-            if len(recs["z"]):
-                parts.append(recs)
-                n += len(recs["z"])
+            for g, sp in enumerate(sps):
+                if inflight[g] is not None:
+                    p, v = inflight[g]
+                    sp.submit(p.float().cpu().numpy(), torch.tanh(v).float().cpu().numpy())
+                    inflight[g] = None
+                    recs = sp.take_records()
+                    if len(recs["z"]):
+                        parts.append(recs)
+                        n += len(recs["z"])
+                x = sp.fill_batch()
+                if len(x):
+                    inflight[g] = model(torch.from_numpy(x).to(device, non_blocking=True))
+        for g, sp in enumerate(sps):
+            if inflight[g] is not None:
+                p, v = inflight[g]
+                sp.submit(p.float().cpu().numpy(), torch.tanh(v).float().cpu().numpy())
     return _concat(parts)
+
+
+def combined_stats(sps):
+    out = {"games": 0, "evals": 0, "decisions": 0, "turns": 0, "results": [0, 0, 0, 0]}
+    for sp in sps:
+        st = sp.stats()
+        for k in ("games", "evals", "decisions", "turns"):
+            out[k] += st[k]
+        out["results"] = [a + b for a, b in zip(out["results"], st["results"])]
+    return out
 
 
 def main(argv=None):
@@ -106,16 +127,18 @@ def main(argv=None):
         st = saved["st"]
         log(f"resumed at generation {st['generation']}")
     log(f"net {cfg['net']}: {infer_flops / 1e6:.1f} MFLOP per evaluation, {train_flops / 1e6:.1f} per training forward")
-    sp = SelfPlay(seed=cfg["seed"] * 1000 + st["generation"], **cfg["selfplay"])
+    spc = dict(cfg["selfplay"])
+    half = max(1, spc.pop("games") // 2)
+    sps = [SelfPlay(games=half, seed=cfg["seed"] * 1000 + st["generation"] * 2 + g, **spc) for g in (0, 1)]
     window = Window(os.path.join(args.run_dir, "shards"))
     t_start = time.time()
     ledger = open(os.path.join(args.run_dir, "ledger.jsonl"), "a")
     while True:
         t0 = time.time()
-        evals0 = sp.stats()["evals"]
-        games0 = sp.stats()["games"]
-        recs = generate(sp, model, device, tc["shard_samples"])
-        stats = sp.stats()
+        evals0 = sum(sp.stats()["evals"] for sp in sps)
+        games0 = sum(sp.stats()["games"] for sp in sps)
+        recs = generate(sps, model, device, tc["shard_samples"])
+        stats = combined_stats(sps)
         n = len(recs["z"])
         evals = stats["evals"] - evals0
         st["evals"] += evals

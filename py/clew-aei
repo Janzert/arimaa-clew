@@ -1,0 +1,4 @@
+#!/bin/sh
+# Runs Clew as an AEI engine: clew-aei --net NET.pt [--visits N]
+# CLEW_PYTHON picks the interpreter (a venv with torch and clew installed).
+exec "${CLEW_PYTHON:-python3}" -m clew.aei "$@"
