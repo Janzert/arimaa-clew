@@ -155,5 +155,13 @@ Early nets learn to pass after a single step: in the first runs, pass is
 the top policy target one step into a turn in 30–45% of positions. Spreading
 the move temperature over every step of a turn made it worse, and that's
 fixed, but the preference is in the search's targets themselves. It isn't
-a value offset between turn starts and mid-turn positions either. Whether
-it fades as the value net improves is open.
+a value offset between turn starts and mid-turn positions either. It's
+strongest in the opening (about 60% in the first 20 turns, 25% after
+turn 80). Whether it fades as the value net improves is open.
+
+With Gumbel search at ~16 simulations a decision, it can run away: with
+the Gumbel noise scaled down after a turn's first decision, pass went
+from 5% to 89% of top targets in 18 generations. The improved policy
+target then mostly follows the prior, and only the noise keeps other
+actions in play. With full noise at every decision it stays near PUCT's
+level. The run loop warns when the share stays above 70%.
