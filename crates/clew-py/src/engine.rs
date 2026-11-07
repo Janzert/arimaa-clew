@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use clew_core::convert::{from_position, move_notation, state_from_positions};
+use clew_core::convert::{move_notation, state_from_game};
 use clew_core::encode::{INPUT_SIZE, NUM_PLANES, encode};
 use clew_core::state::{Phase, State, repetition_key};
 use clew_core::{Action, NUM_ACTIONS, Repetitions};
@@ -33,32 +33,7 @@ fn err(e: impl std::fmt::Display) -> PyErr {
 impl Engine {
     /// Clew's state at the current position, with the repetition counts.
     fn clew_state(&self) -> (State, HashMap<u64, u32>) {
-        let g = &self.game;
-        let abs = g.start_ply() + g.ply_count();
-        let pos = g.current_position();
-        let mut reps = HashMap::new();
-        if abs == 0 {
-            return (State::new(), reps);
-        }
-        if abs == 1 {
-            // Silver to set up, gold's pieces placed.
-            let mut s = State::new();
-            s.board = from_position(pos);
-            s.side = Color::Silver;
-            s.phase = Phase::Setup { placed: 16 };
-            return (s, reps);
-        }
-        let first = 2usize.saturating_sub(g.start_ply());
-        let mut earlier = Vec::new();
-        for ply in first..=g.ply_count() {
-            let p = g.position_at(ply).unwrap();
-            *reps.entry(repetition_key(&from_position(p), p.side_to_move())).or_insert(0) += 1;
-            if ply < g.ply_count() {
-                earlier.push(p.clone());
-            }
-        }
-        let s = state_from_positions(pos, &earlier, (abs - 2) as u32);
-        (s, reps)
+        state_from_game(&self.game)
     }
 }
 
@@ -97,6 +72,33 @@ impl Engine {
     fn make_move(&mut self, text: &str) -> PyResult<()> {
         self.game.play_notation(text).map_err(err)?;
         Ok(())
+    }
+
+    /// The last search root's edges: (action, visits, prior, value from the
+    /// root's view or None), most visited first.
+    fn root_edges(&self) -> Vec<(String, u32, f32, Option<f32>)> {
+        if self.tree.root == clew_search::mcts::NONE {
+            return Vec::new();
+        }
+        let root = self.tree.root_node();
+        let mut out: Vec<(String, u32, f32, Option<f32>)> = root
+            .edges
+            .iter()
+            .map(|e| {
+                let q = (e.child != clew_search::mcts::NONE).then(|| {
+                    let c = &self.tree.nodes[e.child as usize];
+                    if e.flips { -c.q } else { c.q }
+                });
+                (e.action.describe(), e.n, e.prior, q)
+            })
+            .collect();
+        out.sort_by_key(|e| std::cmp::Reverse(e.1));
+        out
+    }
+
+    /// Forgets the search tree (for testing reuse).
+    fn clear_tree(&mut self) {
+        self.tree = Tree::new();
     }
 
     fn side_to_move(&self) -> &'static str {

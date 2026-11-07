@@ -5,7 +5,9 @@ use howdah_arimaa::{Color, Piece, PieceKind, Placement, Position, Square, Step, 
 
 use crate::action::Action;
 use crate::board::{Board, Dir, NKINDS, THEM, US};
-use crate::state::State;
+use std::collections::HashMap;
+
+use crate::state::{Phase, State, repetition_key};
 
 pub const KINDS: [PieceKind; NKINDS] = [
     PieceKind::Rabbit,
@@ -118,4 +120,33 @@ pub fn move_notation(start: &State, actions: &[Action]) -> String {
         a.apply(&mut board);
     }
     notation::format_steps(&effects)
+}
+
+/// Clew's state at the end of a howdah game, with the repetition counts of
+/// the positions since the setups (the current one included).
+pub fn state_from_game(g: &howdah_arimaa::Game) -> (State, HashMap<u64, u32>) {
+    let abs = g.start_ply() + g.ply_count();
+    let pos = g.current_position();
+    let mut reps = HashMap::new();
+    if abs == 0 {
+        return (State::new(), reps);
+    }
+    if abs == 1 {
+        // Silver to set up, gold's pieces placed.
+        let mut s = State::new();
+        s.board = from_position(pos);
+        s.side = Color::Silver;
+        s.phase = Phase::Setup { placed: 16 };
+        return (s, reps);
+    }
+    let first = 2usize.saturating_sub(g.start_ply());
+    let mut earlier = Vec::new();
+    for ply in first..=g.ply_count() {
+        let p = g.position_at(ply).unwrap();
+        *reps.entry(repetition_key(&from_position(p), p.side_to_move())).or_insert(0) += 1;
+        if ply < g.ply_count() {
+            earlier.push(p.clone());
+        }
+    }
+    (state_from_positions(pos, &earlier, (abs - 2) as u32), reps)
 }

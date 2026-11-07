@@ -36,6 +36,10 @@ pub struct SelfPlayConfig {
     pub temp_end: f64,
     pub temp_halflife: f64,
     pub temp_setup: f64,
+    /// Temperature for decisions after a turn's first. Sampling every step
+    /// at the turn's temperature compounds into random turns (and many
+    /// early passes), so later steps are chosen nearly greedily.
+    pub temp_midturn: f64,
     /// Evaluate a random half of positions mirrored east to west.
     pub random_mirror: bool,
     pub seed: u64,
@@ -55,6 +59,7 @@ impl Default for SelfPlayConfig {
             temp_end: 0.2,
             temp_halflife: 8.0,
             temp_setup: 1.0,
+            temp_midturn: 0.1,
             random_mirror: true,
             seed: 1,
         }
@@ -150,6 +155,9 @@ impl Slot {
     fn temperature(cfg: &SelfPlayConfig, state: &State) -> f64 {
         if state.is_setup() {
             return cfg.temp_setup;
+        }
+        if state.steps_left < 4 {
+            return cfg.temp_midturn;
         }
         let t = cfg.temp_start * 0.5f64.powf(state.turn as f64 / cfg.temp_halflife);
         t.max(cfg.temp_end)

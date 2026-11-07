@@ -193,3 +193,43 @@ fn silver_frame_round_trips() {
         game.advance(a, next);
     }
 }
+
+/// The engine rebuilds Clew's state from howdah's game before each search;
+/// it must be the state Clew's own game reached, history and repetition
+/// counts included.
+#[test]
+fn state_from_a_howdah_game_matches_clews() {
+    let mut rng = Rng(4242);
+    for _ in 0..30 {
+        let mut game = Game::new(120);
+        let mut reference = howdah_arimaa::Game::new();
+        let mut moves_seen = 0;
+        while !game.state.is_terminal() {
+            if game.state.phase != clew_core::Phase::Move || game.state.is_turn_start() {
+                let at_move_start = game.current.is_empty();
+                if at_move_start {
+                    let (s, reps) = clew_core::convert::state_from_game(&reference);
+                    assert_eq!(s.board, game.state.board, "board");
+                    assert_eq!(s.side, game.state.side);
+                    assert_eq!(s.phase, game.state.phase);
+                    if !s.is_setup() {
+                        assert_eq!(s.start, game.state.start, "start");
+                        assert_eq!(s.prev, game.state.prev, "previous turns' boards");
+                        assert_eq!(s.turn, game.state.turn);
+                        assert_eq!(s.steps_left, 4);
+                        assert_eq!(reps, game.reps, "repetition counts");
+                    }
+                }
+            }
+            let Some((a, next)) = random_action(&game, &mut rng) else { break };
+            game.advance(a, next);
+            if game.moves.len() > moves_seen {
+                moves_seen = game.moves.len();
+                if game.state.is_terminal() {
+                    break;
+                }
+                reference.play_notation(&game.notation().pop().unwrap()).unwrap();
+            }
+        }
+    }
+}
