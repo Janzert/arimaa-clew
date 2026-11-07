@@ -40,6 +40,9 @@ pub struct SelfPlayConfig {
     /// at the turn's temperature compounds into random turns (and many
     /// early passes), so later steps are chosen nearly greedily.
     pub temp_midturn: f64,
+    /// The Gumbel noise scale for decisions after a turn's first (1 at the
+    /// first), for the same reason.
+    pub gumbel_midturn_noise: f32,
     /// Evaluate a random half of positions mirrored east to west.
     pub random_mirror: bool,
     pub seed: u64,
@@ -60,6 +63,7 @@ impl Default for SelfPlayConfig {
             temp_halflife: 8.0,
             temp_setup: 1.0,
             temp_midturn: 0.1,
+            gumbel_midturn_noise: 0.25,
             random_mirror: true,
             seed: 1,
         }
@@ -201,7 +205,10 @@ impl Slot {
             };
             if !d.prepared && self.tree.root_node().evaluated {
                 if cfg.search.gumbel {
-                    self.tree.prepare_gumbel_root(&cfg.search, d.budget, 1.0, &mut self.rng);
+                    let s = self.game.state;
+                    let noise =
+                        if !s.is_setup() && s.steps_left < 4 { cfg.gumbel_midturn_noise } else { 1.0 };
+                    self.tree.prepare_gumbel_root(&cfg.search, d.budget, noise, &mut self.rng);
                 } else {
                     self.tree.prepare_root(&cfg.search, d.full, &mut self.rng);
                 }
