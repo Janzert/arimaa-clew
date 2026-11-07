@@ -1,0 +1,81 @@
+"""The data pipeline agrees with itself: stored records turn back into the
+planes self-play encoded, mirroring moves inputs and targets together, and
+the batch's targets are the records'."""
+
+import numpy as np
+import torch
+
+import clew
+from clew.data import FIELDS, Window, make_batch, save_shard, unpack_board
+from clew.model import Net, NetConfig, count_flops
+
+
+def records(n_games=6, seed=3):
+    sp = clew.SelfPlay(games=4, full_visits=16, fast_visits=4, turn_cap=60, seed=seed)
+    parts = []
+    while sp.stats()["games"] < n_games:
+        x = sp.fill_batch()
+        sp.submit(np.zeros((len(x), clew.NUM_ACTIONS), np.float32), np.zeros(len(x), np.float32))
+        r = sp.take_records()
+        if len(r["z"]):
+            parts.append(r)
+    from clew.data import _concat
+
+    return _concat(parts)
+
+
+def test_records_round_trip_through_the_encoder():
+    r = records()
+    n = len(r["z"])
+    assert n > 20
+    x = clew.encode_states(r["boards"], r["meta"], r["turn"], np.zeros(n, bool))
+    assert x.shape == (n, clew.NUM_PLANES, 8, 8)
+    # Pieces on the board planes match the stored bitboards.
+    pieces = x[:, :12].reshape(n, 12, 64).sum(axis=2)
+    counts = np.array([[bin(int(w)).count("1") for w in row] for row in r["boards"][:, 0]])
+    assert (pieces == counts).all()
+
+
+def test_mirroring_moves_inputs_and_policy_together(tmp_path):
+    r = records()
+    save_shard(str(tmp_path / "000000.npz"), r)
+    w = Window(str(tmp_path))
+    w.load(len(r["z"]))
+    rng = np.random.default_rng(0)
+    b = make_batch(w, 64, rng, "cpu")
+    # Each sample's policy mass is on actions whose piece square holds a
+    # piece of ours in the (possibly mirrored) input, for steps and pulls.
+    x = b["x"].numpy()
+    pol = b["policy"].numpy()
+    ours = x[:, :6].sum(axis=1).reshape(len(x), 64) > 0
+    setup = x[:, 52, 0, 0] > 0
+    checked = 0
+    for i in range(len(x)):
+        if setup[i]:
+            continue
+        for a in np.nonzero(pol[i])[0]:
+            plane, sq = divmod(int(a), 64)
+            if plane < 4 or 16 <= plane < 28:
+                assert ours[i, sq], (i, clew.describe_action(int(a)))
+                checked += 1
+    assert checked > 10
+    assert np.allclose(pol.sum(axis=1), 1.0, atol=1e-4)
+
+
+def test_future_board_classes():
+    words = np.zeros((2, 12), np.uint64)
+    words[0, 5] = np.uint64(1)  # our elephant on a1
+    words[1, 6] = np.uint64(1) << np.uint64(63)  # their rabbit on h8
+    c = unpack_board(words, np.array([False, True]))
+    assert c[0, 0] == 6 and c[0].sum() == 6
+    # Mirrored: h8 becomes a8 (square 56).
+    assert c[1, 56] == 7 and c[1].sum() == 7
+
+
+def test_heads_and_flops():
+    net = Net(NetConfig(blocks=2, channels=16)).eval()
+    out = net(torch.zeros(3, clew.NUM_PLANES, 8, 8), aux=True)
+    assert out["policy"].shape == (3, clew.NUM_ACTIONS)
+    assert out["future"].shape == (3, 13, 8, 8)
+    assert count_flops(net, aux=True) > count_flops(net, aux=False) > 0
+    assert set(FIELDS) >= {"boards", "policy_idx", "weight"}
