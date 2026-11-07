@@ -15,7 +15,9 @@ import sys
 import torch
 
 from . import Engine
+from . import devflops
 from .match import is_single, load
+from .model import Net, count_flops
 
 TIME_OPTIONS = {
     "tcmove", "tcreserve", "tcpercent", "tcmax", "tctotal", "tcturns", "tcturntime",
@@ -38,8 +40,11 @@ class Aei:
         self.setup_visits = setup_visits
         self.batch = 32
         self.tc = {}
+        self.evals = 0
+        self.flops_per_eval = count_flops(self.net, aux=False) if isinstance(self.net, Net) else 0
 
     def evaluate(self, x):
+        self.evals += len(x)
         with torch.inference_mode():
             p, v = self.net(torch.from_numpy(x).to(self.device))
             return p.float().cpu().numpy(), torch.tanh(v).float().cpu().numpy()
@@ -105,6 +110,7 @@ class Aei:
                 elif cmd == "stop":
                     pass
                 elif cmd == "quit":
+                    devflops.log("aei", self.evals * self.flops_per_eval)
                     return
                 else:
                     say(f"log Warning: unknown command {cmd}")

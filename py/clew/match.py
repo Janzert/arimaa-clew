@@ -14,7 +14,8 @@ import time
 import torch
 
 from . import NUM_ACTIONS, NUM_PLANES_SINGLE, Arena
-from .model import Net, NetConfig
+from . import devflops
+from .model import Net, NetConfig, count_flops
 
 
 class Uniform:
@@ -50,16 +51,20 @@ def play(nets, games, visits, device, parallel=128, seed=1, turn_cap=300, gumbel
     arena = Arena(games, visits[0], visits[1], parallel=parallel, turn_cap=turn_cap, gumbel=gumbel,
                   single0=is_single(nets[0]), single1=is_single(nets[1]), seed=seed)
     results = []
+    evals = [0, 0]
     with torch.inference_mode():
         while not arena.done():
             sizes = arena.fill_batches()
             for p in (0, 1):
                 if sizes[p] == 0:
                     continue
+                evals[p] += sizes[p]
                 x = torch.from_numpy(arena.inputs(p)).to(device)
                 logits, v = nets[p](x)
                 arena.submit(p, logits.float().cpu().numpy(), torch.tanh(v).float().cpu().numpy())
             results.extend(arena.take_results())
+    flops = sum(count_flops(n, aux=False) * e for n, e in zip(nets, evals) if isinstance(n, Net))
+    devflops.log("match", flops, games=games, visits=list(visits))
     return sorted(results)
 
 
