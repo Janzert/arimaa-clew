@@ -231,6 +231,12 @@ def main(argv=None):
         log(f"gen {st['generation']}: {n} samples, {game_n} games ({entry['mean_turns']:.0f} turns, "
             f"results {entry['results']}), {entry['evals_per_s']:.0f} evals/s, "
             f"{total:.3e} FLOP, self-play {t1 - t0:.0f}s, train {steps} steps {t2 - t1:.0f}s; {lt}")
+        recent_pass = st.setdefault("recent_pass", [])
+        recent_pass.append(pass_share)
+        del recent_pass[:-3]
+        if len(recent_pass) == 3 and min(recent_pass) > 0.7:
+            log(f"WARNING: pass is the top target one step into a turn in {min(recent_pass):.0%}+ of positions "
+                f"for three generations: self-play may be collapsing (see docs/DESIGN.md)")
         torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "st": st, "cfg": cfg}, state_path + ".tmp")
         os.replace(state_path + ".tmp", state_path)
         if steps and total >= st["next_checkpoint"]:
