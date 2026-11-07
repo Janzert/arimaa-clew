@@ -28,5 +28,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install maturin numpy pytest torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
-      - run: pip install ./py
-      - run: cd py && python -m pytest -q tests
+      # Build the wheel and test the installed package from outside py/, so
+      # the source directory (without the extension) isn't what's imported.
+      - run: cd py && maturin build --release -o dist && pip install dist/*.whl
+      - run: python -m pytest -q py/tests
