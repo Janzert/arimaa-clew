@@ -17,7 +17,9 @@ import time
 import numpy as np
 import torch
 
-from . import NUM_PLANES_SINGLE, SelfPlay
+from . import NUM_ACTIONS, NUM_PLANES_SINGLE, SelfPlay
+
+PASS_INDEX = NUM_ACTIONS - 1
 from .data import FIELDS, Window, _concat, make_batch, save_shard
 from .model import GraphedInference, Net, NetConfig, count_flops
 from .train import LossWeights, make_optimizer, train_step
@@ -101,6 +103,17 @@ def fetch(handle, graphs, g):
     return p.float().cpu().numpy(), torch.tanh(v).float().cpu().numpy()
 
 
+def pass_after_one_step(recs):
+    """Share of records one step into a turn whose top policy target is
+    pass (a diagnostic: the nets learn to cut turns short)."""
+    meta, pidx, pp = recs["meta"], recs["policy_idx"], recs["policy_p"]
+    m = (meta[:, 1] == 255) & (meta[:, 0] == 3)
+    if not m.any():
+        return 0.0
+    best = pidx[np.arange(len(pidx)), pp.argmax(axis=1)]
+    return float((best[m] == PASS_INDEX).mean())
+
+
 def combined_stats(sps):
     out = {"games": 0, "evals": 0, "decisions": 0, "turns": 0, "results": [0, 0, 0, 0]}
     for sp in sps:
@@ -169,6 +182,7 @@ def main(argv=None):
         recs = generate(sps, model, device, tc["shard_samples"], graphs)
         stats = combined_stats(sps)
         n = len(recs["z"])
+        pass_share = pass_after_one_step(recs)
         evals = stats["evals"] - evals0
         st["evals"] += evals
         st["selfplay_flops"] += evals * infer_flops
@@ -207,6 +221,7 @@ def main(argv=None):
             "results": [a - b for a, b in zip(stats["results"], before["results"])],
             "mean_turns": (stats["turns"] - before["turns"]) / game_n,
             "games_this_gen": game_n,
+            "pass_after_one": pass_share,
             "loss": terms_avg,
         }
         ledger.write(json.dumps(entry) + "\n")
