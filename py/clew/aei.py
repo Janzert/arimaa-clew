@@ -15,7 +15,7 @@ import sys
 import torch
 
 from . import Engine
-from .match import load
+from .match import is_single, load
 
 TIME_OPTIONS = {
     "tcmove", "tcreserve", "tcpercent", "tcmax", "tctotal", "tcturns", "tcturntime",
@@ -33,6 +33,7 @@ class Aei:
         self.device = device
         self.net = load(net, device)
         self.engine = Engine()
+        self.engine.set_single(is_single(self.net))
         self.visits = visits
         self.setup_visits = setup_visits
         self.batch = 32

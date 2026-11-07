@@ -27,6 +27,8 @@ class NetConfig:
     gpool_channels: int = 16
     head_channels: int = 32
     value_hidden: int = 64
+    # Input planes: 56, or 58 for single-step mode (experiment E3).
+    in_planes: int = NUM_PLANES
 
     def to_dict(self):
         return asdict(self)
@@ -68,7 +70,7 @@ class Net(nn.Module):
         super().__init__()
         self.cfg = cfg
         c, hc = cfg.channels, cfg.head_channels
-        self.stem = nn.Conv2d(NUM_PLANES, c, 3, padding=1, bias=False)
+        self.stem = nn.Conv2d(cfg.in_planes, c, 3, padding=1, bias=False)
         self.blocks = nn.Sequential(
             *[
                 Block(c, cfg.gpool_channels if (i + 1) % cfg.gpool_every == 0 else 0)
@@ -152,7 +154,7 @@ def count_flops(model: Net, aux: bool) -> int:
     model.eval()
     dev = next(model.parameters()).device
     with torch.no_grad():
-        model(torch.zeros(1, NUM_PLANES, 8, 8, device=dev), aux=aux)
+        model(torch.zeros(1, model.cfg.in_planes, 8, 8, device=dev), aux=aux)
     model.train(was_training)
     for h in hooks:
         h.remove()
@@ -170,7 +172,7 @@ class GraphedInference:
 
     def __init__(self, model, batch, device):
         self.model, self.batch, self.device = model, batch, device
-        self.x = torch.zeros(batch, NUM_PLANES, 8, 8, device=device)
+        self.x = torch.zeros(batch, model.cfg.in_planes, 8, 8, device=device)
         self.capture()
 
     def capture(self):

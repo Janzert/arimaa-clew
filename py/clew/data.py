@@ -109,13 +109,13 @@ def unpack_board(words, mirror_mask):
     return classes
 
 
-def make_batch(window, batch_size, rng, device, q_mix=0.5):
+def make_batch(window, batch_size, rng, device, q_mix=0.5, single=False):
     d = window.data
     idx = rng.choice(window.size, size=batch_size, p=window.probs)
     meta = d["meta"][idx]
     setup = meta[:, 1] != 255
     mir = (rng.random(batch_size) < 0.5) & ~setup
-    x = encode_states(d["boards"][idx], meta, d["turn"][idx], mir)
+    x = encode_states(d["boards"][idx], meta, d["turn"][idx], mir, single)
     pidx = d["policy_idx"][idx].astype(np.int64)
     pval = d["policy_p"][idx]
     valid = pidx >= 0

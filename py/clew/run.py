@@ -17,7 +17,7 @@ import time
 import numpy as np
 import torch
 
-from . import SelfPlay
+from . import NUM_PLANES_SINGLE, SelfPlay
 from .data import FIELDS, Window, _concat, make_batch, save_shard
 from .model import GraphedInference, Net, NetConfig, count_flops
 from .train import LossWeights, make_optimizer, train_step
@@ -133,6 +133,9 @@ def main(argv=None):
     torch.backends.cudnn.benchmark = True
     torch.manual_seed(cfg["seed"])
     rng = np.random.default_rng(cfg["seed"])
+    single = bool(cfg["selfplay"].get("single", False))
+    if single:
+        cfg["net"]["in_planes"] = NUM_PLANES_SINGLE
     model = Net(NetConfig(**cfg["net"])).to(device)
     opt = make_optimizer(model, tc["lr"])
     infer_flops = count_flops(model, aux=False)
@@ -175,7 +178,7 @@ def main(argv=None):
             window.load(st["samples"])
             steps = max(1, int(n * tc["reuse"] / tc["batch"]))
             for _ in range(steps):
-                batch = make_batch(window, tc["batch"], rng, device, tc["q_mix"])
+                batch = make_batch(window, tc["batch"], rng, device, tc["q_mix"], single)
                 _, terms = train_step(model, opt, batch, weights)
                 for k, v in terms.items():
                     terms_avg[k] = terms_avg.get(k, 0.0) + v / steps

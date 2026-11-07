@@ -79,3 +79,30 @@ def test_heads_and_flops():
     assert out["future"].shape == (3, 13, 8, 8)
     assert count_flops(net, aux=True) > count_flops(net, aux=False) > 0
     assert set(FIELDS) >= {"boards", "policy_idx", "weight"}
+
+
+def test_single_step_records_encode_with_their_pending_squares(tmp_path):
+    sp = clew.SelfPlay(games=4, full_visits=16, fast_visits=4, turn_cap=60, seed=5, single=True)
+    parts = []
+    while sp.stats()["games"] < 6:
+        x = sp.fill_batch()
+        assert x.shape[1] == clew.NUM_PLANES_SINGLE
+        sp.submit(np.zeros((len(x), clew.NUM_ACTIONS), np.float32), np.zeros(len(x), np.float32))
+        r = sp.take_records()
+        if len(r["z"]):
+            parts.append(r)
+    from clew.data import _concat
+
+    r = _concat(parts)
+    n = len(r["z"])
+    x = clew.encode_states(r["boards"], r["meta"], r["turn"], np.zeros(n, bool), True)
+    assert x.shape == (n, clew.NUM_PLANES_SINGLE, 8, 8)
+    pending = r["meta"][:, 5] != 255
+    assert pending.any(), "no record mid-push"
+    for i in np.nonzero(pending)[0][:20]:
+        sq = int(r["meta"][i, 5])
+        assert x[i, 56].reshape(64)[sq] == 1.0
+    # Single-step nets take the extra planes.
+    net = Net(NetConfig(blocks=1, channels=8, in_planes=clew.NUM_PLANES_SINGLE)).eval()
+    p, v = net(torch.from_numpy(x[:4]))
+    assert p.shape == (4, clew.NUM_ACTIONS)

@@ -13,7 +13,7 @@ import time
 
 import torch
 
-from . import NUM_ACTIONS, Arena
+from . import NUM_ACTIONS, NUM_PLANES_SINGLE, Arena
 from .model import Net, NetConfig
 
 
@@ -40,8 +40,15 @@ def elo(score):
     return -400 * math.log10(1 / score - 1)
 
 
+def is_single(net):
+    """Whether a net was trained on single-step actions (experiment E3)."""
+    cfg = getattr(net, "cfg", None)
+    return cfg is not None and cfg.in_planes == NUM_PLANES_SINGLE
+
+
 def play(nets, games, visits, device, parallel=128, seed=1, turn_cap=300, gumbel=False):
-    arena = Arena(games, visits[0], visits[1], parallel=parallel, turn_cap=turn_cap, gumbel=gumbel, seed=seed)
+    arena = Arena(games, visits[0], visits[1], parallel=parallel, turn_cap=turn_cap, gumbel=gumbel,
+                  single0=is_single(nets[0]), single1=is_single(nets[1]), seed=seed)
     results = []
     with torch.inference_mode():
         while not arena.done():

@@ -5,7 +5,7 @@
 use howdah_arimaa::Color;
 
 use crate::action::{Action, can_move, for_each_move, our_goal, their_goal};
-use crate::board::{ARMY, Board, KEYS, NKINDS, RABBIT, THEM, US};
+use crate::board::{ARMY, Board, Dir, KEYS, NKINDS, RABBIT, THEM, US, neighbors};
 
 /// How a finished game was decided.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -79,7 +79,23 @@ pub struct State {
     /// Movement turns completed (plies after the setups).
     pub turn: u32,
     pub outcome: Option<Outcome>,
+    /// Single-step mode (experiment E3): each action is one step, the
+    /// enemy's steps of pushes and pulls included, with what a push or
+    /// pull in progress allows kept in the fields below. Off: atomic
+    /// actions (a push or pull is one action).
+    pub single: bool,
+    /// Single-step mode: a push begun (the enemy left `push_to`), which one
+    /// of our pieces stronger than kind `push_kind` must finish next.
+    pub push_to: u8,
+    pub push_kind: u8,
+    /// Single-step mode: our piece of kind `pull_kind` just left
+    /// `pull_from` by a simple step; a weaker enemy beside it may follow.
+    pub pull_from: u8,
+    pub pull_kind: u8,
 }
+
+/// No square (for the single-step fields).
+pub const NO_SQ: u8 = 255;
 
 impl Default for State {
     fn default() -> Self {
@@ -105,7 +121,18 @@ impl State {
             prev: [Board::empty(); 2],
             turn: 0,
             outcome: None,
+            single: false,
+            push_to: NO_SQ,
+            push_kind: 0,
+            pull_from: NO_SQ,
+            pull_kind: 0,
         }
+    }
+
+    /// This state in single-step mode (or back to atomic actions).
+    pub fn with_single(mut self, single: bool) -> State {
+        self.single = single;
+        self
     }
 
     /// A state at the start of a movement turn on `board` (relative to
@@ -120,6 +147,11 @@ impl State {
             prev: [Board::empty(); 2],
             turn: 0,
             outcome: None,
+            single: false,
+            push_to: NO_SQ,
+            push_kind: 0,
+            pull_from: NO_SQ,
+            pull_kind: 0,
         };
         if !can_move(&board) {
             s.outcome = Some(Outcome { winner: Some(side.opponent()), reason: Reason::Immobilization });
@@ -155,10 +187,18 @@ impl State {
         match self.phase {
             Phase::Setup { placed } => self.board.hash ^ KEYS.setup[placed as usize],
             Phase::Move => {
-                self.board.hash
+                let mut k = self.board.hash
                     ^ KEYS.steps_left[self.steps_left as usize]
                     ^ self.start.hash.rotate_left(29)
-                    ^ KEYS.misc[2]
+                    ^ KEYS.misc[2];
+                if self.single {
+                    let pending = self.push_to as u64
+                        | (self.push_kind as u64) << 8
+                        | (self.pull_from as u64) << 16
+                        | (self.pull_kind as u64) << 24;
+                    k ^= KEYS.misc[3] ^ (pending + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17);
+                }
+                k
             }
         }
     }
@@ -192,6 +232,7 @@ impl State {
                     }
                 }
             }
+            Phase::Move if self.single => self.single_steps(reps, &mut f),
             Phase::Move => {
                 let steps = self.steps_left;
                 for_each_move(&self.board, steps, |a, board| {
@@ -213,6 +254,107 @@ impl State {
                     f(Action::Pass, next);
                 }
             }
+        }
+    }
+
+    /// Single-step mode's legal steps: our simple steps, the enemy's steps
+    /// that finish a pull or start a push, the step that finishes a pending
+    /// push, and pass.
+    fn single_steps(&self, reps: &impl Repetitions, f: &mut impl FnMut(Action, State)) {
+        let steps = self.steps_left;
+        let b = &self.board;
+        let empty = !b.all();
+        let free = b.unfrozen(US);
+        // After a step: the end of the turn, if it was the last (and legal).
+        let emit = |f: &mut dyn FnMut(Action, State), a: Action, mut next: State| {
+            if next.steps_left == 0 {
+                if !self.can_end_on(&next.board, reps) {
+                    return;
+                }
+                next.end_turn();
+            }
+            f(a, next);
+        };
+        let base = |board: Board| State {
+            board,
+            steps_left: steps - 1,
+            push_to: NO_SQ,
+            push_kind: 0,
+            pull_from: NO_SQ,
+            pull_kind: 0,
+            ..*self
+        };
+        if self.push_to != NO_SQ {
+            let t = self.push_to as usize;
+            for k in (self.push_kind as usize + 1)..NKINDS {
+                let mut ps = b.bb[US][k] & free & neighbors(1u64 << t);
+                while ps != 0 {
+                    let p = ps.trailing_zeros() as usize;
+                    ps &= ps - 1;
+                    let mut nb = *b;
+                    nb.shift(US, k, p, t);
+                    nb.captures_near(p);
+                    emit(f, Action::Step { from: p as u8, dir: Dir::between(p, t).unwrap() }, base(nb));
+                }
+            }
+            return;
+        }
+        // Our simple steps.
+        for k in 0..NKINDS {
+            let mut movers = b.bb[US][k] & free;
+            while movers != 0 {
+                let p = movers.trailing_zeros() as usize;
+                movers &= movers - 1;
+                let pb = 1u64 << p;
+                let back = if k == RABBIT { pb >> 8 } else { 0 };
+                let mut dests = neighbors(pb) & empty & !back;
+                while dests != 0 {
+                    let t = dests.trailing_zeros() as usize;
+                    dests &= dests - 1;
+                    let mut nb = *b;
+                    nb.shift(US, k, p, t);
+                    nb.captures_near(p);
+                    let mut next = base(nb);
+                    next.pull_from = p as u8;
+                    next.pull_kind = k as u8;
+                    emit(f, Action::Step { from: p as u8, dir: Dir::between(p, t).unwrap() }, next);
+                }
+            }
+        }
+        // Enemy steps: finishing a pull, or starting a push.
+        for ke in 0..NKINDS - 1 {
+            let mut victims = b.bb[THEM][ke];
+            let stronger: u64 = b.bb[US][ke + 1..].iter().fold(0, |a, x| a | x) & free;
+            while victims != 0 {
+                let v = victims.trailing_zeros() as usize;
+                victims &= victims - 1;
+                let vb = 1u64 << v;
+                let can_push = steps >= 2 && neighbors(vb) & stronger != 0;
+                let mut dests = neighbors(vb) & empty;
+                while dests != 0 {
+                    let t = dests.trailing_zeros() as usize;
+                    dests &= dests - 1;
+                    let is_pull = self.pull_from as usize == t && ke < self.pull_kind as usize;
+                    if !is_pull && !can_push {
+                        continue;
+                    }
+                    let mut nb = *b;
+                    nb.shift(THEM, ke, v, t);
+                    nb.captures_near(v);
+                    let mut next = base(nb);
+                    if !is_pull {
+                        next.push_to = v as u8;
+                        next.push_kind = ke as u8;
+                    }
+                    emit(f, Action::Step { from: v as u8, dir: Dir::between(v, t).unwrap() }, next);
+                }
+            }
+        }
+        if steps < 4 && self.can_end_on(&self.board, reps) {
+            let mut next = base(self.board);
+            next.steps_left = steps;
+            next.end_turn();
+            f(Action::Pass, next);
         }
     }
 
@@ -282,6 +424,8 @@ impl State {
         self.start = self.board;
         self.steps_left = 4;
         self.turn += 1;
+        self.push_to = NO_SQ;
+        self.pull_from = NO_SQ;
         if self.outcome.is_none() && !can_move(&self.board) {
             self.outcome = Some(Outcome { winner: Some(mover), reason: Reason::Immobilization });
         }
@@ -295,6 +439,8 @@ impl State {
             board: self.board.mirrored(),
             start: self.start.mirrored(),
             prev: [self.prev[0].mirrored(), self.prev[1].mirrored()],
+            push_to: if self.push_to == NO_SQ { NO_SQ } else { self.push_to ^ 7 },
+            pull_from: if self.pull_from == NO_SQ { NO_SQ } else { self.pull_from ^ 7 },
             ..*self
         }
     }

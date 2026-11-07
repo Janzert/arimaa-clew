@@ -123,8 +123,10 @@ impl Action {
     pub fn raw_steps(self, board: &Board) -> Vec<RawStep> {
         match self {
             Action::Step { from, dir } => {
+                // Our piece, or (in single-step mode) the enemy's.
                 let (from, to) = (from as usize, dir.step(from as usize).unwrap());
-                vec![(US, board.kind_at(US, from).unwrap(), from, to)]
+                let (c, k) = board.piece_at(from).unwrap();
+                vec![(c, k, from, to)]
             }
             Action::Push { victim, dir, pusher } => {
                 let v = victim as usize;

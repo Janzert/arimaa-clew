@@ -69,6 +69,12 @@ impl Game {
         g
     }
 
+    /// Switches the game to single-step actions (experiment E3).
+    pub fn set_single(&mut self, single: bool) {
+        self.state.single = single;
+        self.current_start.single = single;
+    }
+
     pub fn legal_actions(&self) -> Vec<(Action, State)> {
         self.state.legal_actions(&self.reps)
     }

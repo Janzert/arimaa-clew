@@ -5,7 +5,7 @@
 //! which gives the variety; after that each side plays its most-visited
 //! action. Colors alternate by game, so games come in pairs.
 
-use clew_core::encode::{INPUT_SIZE, encode};
+use clew_core::encode::{encode, planes};
 use clew_core::state::{Outcome, Reason, State, repetition_key};
 use clew_core::{Game, NUM_ACTIONS, Repetitions};
 use howdah_arimaa::Color;
@@ -22,6 +22,8 @@ pub struct ArenaConfig {
     pub turn_cap: u32,
     pub setup_temp: f64,
     pub search: SearchConfig,
+    /// Each player's action space: single steps (E3) or atomic actions.
+    pub single: [bool; 2],
     pub seed: u64,
 }
 
@@ -118,14 +120,15 @@ impl Arena {
             }
         }
         for p in 0..2 {
-            self.inputs[p].resize(self.batches[p].len() * INPUT_SIZE, 0.0);
+            let size = planes(self.cfg.single[p]) * 64;
+            self.inputs[p].resize(self.batches[p].len() * size, 0.0);
             for (b, &i) in self.batches[p].iter().enumerate() {
                 let slot = self.slots[i].as_mut().unwrap();
                 let tree = &slot.trees[p];
                 let state = tree.nodes[tree.pending_node() as usize].state;
                 let rep = repeated_flag(&slot.game, &state);
                 slot.mirror = !state.is_setup() && self.rng.below(2) == 1;
-                encode(&state, rep, slot.mirror, &mut self.inputs[p][b * INPUT_SIZE..(b + 1) * INPUT_SIZE]);
+                encode(&state, rep, slot.mirror, &mut self.inputs[p][b * size..(b + 1) * size]);
             }
         }
         [self.batches[0].len(), self.batches[1].len()]
@@ -182,6 +185,12 @@ impl Arena {
             let p = Self::player_to_move(slot);
             let state = slot.game.state;
             let Some((done, budget, prepared)) = slot.decision else {
+                // Each player searches in its own action space; positions
+                // between turns are the same in both.
+                if slot.game.state.is_turn_start() || slot.game.state.is_setup() {
+                    slot.game.state.single = self.cfg.single[p];
+                }
+                let state = slot.game.state;
                 let legal = slot.game.legal_actions();
                 if legal.is_empty() {
                     slot.game.state.outcome =

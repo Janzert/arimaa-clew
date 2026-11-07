@@ -6,7 +6,7 @@
 //! input planes, so training and self-play share one encoder.
 
 use clew_core::board::{Board, NKINDS};
-use clew_core::encode::{INPUT_SIZE, NUM_PLANES, encode};
+use clew_core::encode::{NUM_PLANES, encode};
 use clew_core::state::{Phase, State};
 use clew_core::{Action, NUM_ACTIONS};
 use clew_search::mcts::SearchConfig;
@@ -47,7 +47,7 @@ fn board_from_words(w: &[u64]) -> Board {
     b
 }
 
-fn state_from_row(boards: &[u64], meta: &[u8], turn: u32) -> State {
+fn state_from_row(boards: &[u64], meta: &[u8], turn: u32, single: bool) -> State {
     let mut s = State::new();
     s.board = board_from_words(&boards[0..12]);
     s.start = board_from_words(&boards[12..24]);
@@ -56,6 +56,11 @@ fn state_from_row(boards: &[u64], meta: &[u8], turn: u32) -> State {
     s.phase = if meta[1] == 255 { Phase::Move } else { Phase::Setup { placed: meta[1] } };
     s.side = if meta[3] == 0 { Color::Gold } else { Color::Silver };
     s.turn = turn;
+    s.single = single;
+    s.push_to = meta[5];
+    s.pull_from = meta[6];
+    s.push_kind = meta[7] >> 4;
+    s.pull_kind = meta[7] & 15;
     s
 }
 
@@ -91,6 +96,9 @@ fn records_to_dict<'py>(py: Python<'py>, recs: &[Record]) -> PyResult<Bound<'py,
         meta[[i, 2]] = r.repeated as u8;
         meta[[i, 3]] = s.side.index() as u8;
         meta[[i, 4]] = r.reason;
+        meta[[i, 5]] = s.push_to;
+        meta[[i, 6]] = s.pull_from;
+        meta[[i, 7]] = s.push_kind << 4 | s.pull_kind;
         turn[i] = s.turn;
         for (j, &(a, v)) in r.policy.iter().enumerate() {
             pidx[[i, j]] = a as i16;
@@ -144,7 +152,7 @@ impl SelfPlay {
     #[pyo3(signature = (
         games = 256, full_visits = 400, fast_visits = 80, full_fraction = 0.25, turn_cap = 300, cap_score = false,
         temp_start = 0.8, temp_end = 0.2, temp_halflife = 8.0, temp_setup = 1.0, temp_midturn = 0.1, gumbel_midturn_noise = 0.25,
-        random_mirror = true,
+        random_mirror = true, single = false,
         c_puct = 1.1, fpu_reduction = 0.2, root_fpu_reduction = 0.0, dirichlet_total_alpha = 10.0,
         noise_fraction = 0.25, root_policy_temp = 1.1, forced_k = 2.0, max_nodes = 5000,
         gumbel = false, gumbel_m = 16, c_visit = 50.0, c_scale = 0.1, prove_wins = true, seed = 1,
@@ -164,6 +172,7 @@ impl SelfPlay {
         temp_midturn: f64,
         gumbel_midturn_noise: f32,
         random_mirror: bool,
+        single: bool,
         c_puct: f32,
         fpu_reduction: f32,
         root_fpu_reduction: f32,
@@ -209,6 +218,7 @@ impl SelfPlay {
             temp_midturn,
             gumbel_midturn_noise,
             random_mirror,
+            single,
             seed,
         };
         SelfPlay { inner: Inner::new(cfg) }
@@ -219,7 +229,7 @@ impl SelfPlay {
     fn fill_batch<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let b = py.detach(|| self.inner.fill_batch());
         let v = self.inner.inputs().to_vec();
-        Ok(PyArray1::from_vec(py, v).reshape([b, NUM_PLANES, 8, 8])?.into_any())
+        Ok(PyArray1::from_vec(py, v).reshape([b, self.inner.planes(), 8, 8])?.into_any())
     }
 
     /// Gives back the network's policy logits (batch, NUM_ACTIONS) and
@@ -269,7 +279,10 @@ struct Arena {
 #[pymethods]
 impl Arena {
     #[new]
-    #[pyo3(signature = (games, visits0, visits1, parallel = 128, turn_cap = 300, setup_temp = 1.0, gumbel = false, seed = 1))]
+    #[pyo3(signature = (
+        games, visits0, visits1, parallel = 128, turn_cap = 300, setup_temp = 1.0, gumbel = false,
+        single0 = false, single1 = false, seed = 1,
+    ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         games: usize,
@@ -279,6 +292,8 @@ impl Arena {
         turn_cap: u32,
         setup_temp: f64,
         gumbel: bool,
+        single0: bool,
+        single1: bool,
         seed: u64,
     ) -> Arena {
         let cfg = clew_search::arena::ArenaConfig {
@@ -288,6 +303,7 @@ impl Arena {
             turn_cap,
             setup_temp,
             search: SearchConfig { gumbel, ..SearchConfig::default() },
+            single: [single0, single1],
             seed,
         };
         Arena { inner: clew_search::arena::Arena::new(cfg) }
@@ -306,8 +322,9 @@ impl Arena {
     /// Player `player`'s input planes, float32 (batch, planes, 8, 8).
     fn inputs<'py>(&self, py: Python<'py>, player: usize) -> PyResult<Bound<'py, PyAny>> {
         let v = self.inner.inputs(player).to_vec();
-        let n = v.len() / INPUT_SIZE;
-        Ok(PyArray1::from_vec(py, v).reshape([n, NUM_PLANES, 8, 8])?.into_any())
+        let planes = clew_core::encode::planes(self.inner.cfg.single[player]);
+        let n = v.len() / (planes * 64);
+        Ok(PyArray1::from_vec(py, v).reshape([n, planes, 8, 8])?.into_any())
     }
 
     fn submit(
@@ -334,15 +351,17 @@ impl Arena {
 }
 
 /// Input planes for stored states: boards uint64 (n, 4, 12), meta uint8
-/// (n, 8), turn uint32 (n,), mirror bool (n,). Returns float32 (n, planes,
-/// 8, 8).
+/// (n, 8), turn uint32 (n,), mirror bool (n,), and whether the records are
+/// single-step mode's. Returns float32 (n, planes, 8, 8).
 #[pyfunction]
+#[pyo3(signature = (boards, meta, turn, mirror, single = false))]
 fn encode_states<'py>(
     py: Python<'py>,
     boards: PyReadonlyArray3<u64>,
     meta: PyReadonlyArray2<u8>,
     turn: PyReadonlyArray1<u32>,
     mirror: PyReadonlyArray1<bool>,
+    single: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let b = boards.as_array();
     let m = meta.as_array();
@@ -352,15 +371,16 @@ fn encode_states<'py>(
     if b.shape()[1] != 4 || b.shape()[2] != 12 || m.shape() != [n, META] || t.len() != n || mi.len() != n {
         return Err(PyValueError::new_err("array shapes don't match"));
     }
-    let mut out = vec![0f32; n * INPUT_SIZE];
+    let size = clew_core::encode::planes(single) * 64;
+    let mut out = vec![0f32; n * size];
     for i in 0..n {
         let words: Vec<u64> = b.slice(numpy::ndarray::s![i, .., ..]).iter().copied().collect();
         let row: Vec<u8> = m.row(i).to_vec();
-        let s = state_from_row(&words, &row, t[i]);
+        let s = state_from_row(&words, &row, t[i], single);
         let mir = mi[i] && !s.is_setup();
-        encode(&s, row[2] != 0, mir, &mut out[i * INPUT_SIZE..(i + 1) * INPUT_SIZE]);
+        encode(&s, row[2] != 0, mir, &mut out[i * size..(i + 1) * size]);
     }
-    Ok(PyArray1::from_vec(py, out).reshape([n, NUM_PLANES, 8, 8])?.into_any())
+    Ok(PyArray1::from_vec(py, out).reshape([n, size / 64, 8, 8])?.into_any())
 }
 
 /// `table[a]` is action `a` mirrored east to west (int64, NUM_ACTIONS).
@@ -386,6 +406,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(describe_action, m)?)?;
     m.add("NUM_ACTIONS", NUM_ACTIONS)?;
     m.add("NUM_PLANES", NUM_PLANES)?;
+    m.add("NUM_PLANES_SINGLE", clew_core::encode::NUM_PLANES_SINGLE)?;
     m.add("MOVE_PLANES", clew_core::action::MOVE_PLANES)?;
     m.add("POLICY_PLANES", clew_core::action::PLANES)?;
     Ok(())

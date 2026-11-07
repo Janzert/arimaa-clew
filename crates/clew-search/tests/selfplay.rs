@@ -31,11 +31,26 @@ fn gumbel_records_have_sane_targets() {
     check(cfg);
 }
 
+#[test]
+fn single_step_records_have_sane_targets() {
+    let cfg = SelfPlayConfig {
+        games: 8,
+        full_visits: 40,
+        fast_visits: 10,
+        turn_cap: 80,
+        seed: 7,
+        single: true,
+        ..Default::default()
+    };
+    check(cfg);
+}
+
 fn check(cfg: SelfPlayConfig) {
     let mut sp = SelfPlay::new(cfg);
     let mut records = Vec::new();
     while sp.games_finished < 12 {
         let b = sp.fill_batch();
+        assert_eq!(sp.inputs().len(), b * sp.planes() * 64);
         sp.submit(&vec![0.0; b * NUM_ACTIONS], &vec![0.0; b]);
         records.extend(sp.take_records());
     }

@@ -92,7 +92,21 @@ fn random_states(seed: u64, n: usize) -> Vec<State> {
 
 #[test]
 fn mirroring_maps_legal_actions_and_planes() {
-    for s in random_states(42, 400) {
+    let atomic = random_states(42, 400);
+    // Single-step states, some mid-push or mid-pull.
+    let mut single = Vec::new();
+    for s in random_states(43, 200) {
+        let s = s.with_single(true);
+        single.push(s);
+        for (_, n) in s.legal_actions(&NoRepetitions).into_iter().take(12) {
+            if !n.is_terminal() && n.side == s.side {
+                single.push(n);
+            }
+        }
+    }
+    assert!(single.iter().any(|s| s.push_to != clew_core::state::NO_SQ));
+    assert!(single.iter().any(|s| s.pull_from != clew_core::state::NO_SQ));
+    for s in atomic.into_iter().chain(single) {
         let m = s.mirrored();
         let ours: HashSet<(usize, u64)> = s
             .legal_actions(&NoRepetitions)
@@ -102,8 +116,9 @@ fn mirroring_maps_legal_actions_and_planes() {
         let theirs: HashSet<(usize, u64)> =
             m.legal_actions(&NoRepetitions).iter().map(|(a, n)| (a.index(), n.key())).collect();
         assert_eq!(ours, theirs, "\n{}", s.board.diagram());
-        let mut a = vec![0.0; INPUT_SIZE];
-        let mut b = vec![0.0; INPUT_SIZE];
+        let n = clew_core::encode::planes(s.single) * 64;
+        let mut a = vec![0.0; n];
+        let mut b = vec![0.0; n];
         encode(&s, false, true, &mut a);
         encode(&m, false, false, &mut b);
         assert_eq!(a, b);

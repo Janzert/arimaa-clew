@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use clew_core::convert::{move_notation, state_from_game};
-use clew_core::encode::{INPUT_SIZE, NUM_PLANES, encode};
+use clew_core::encode::encode;
 use clew_core::state::{Phase, State, repetition_key};
 use clew_core::{Action, NUM_ACTIONS, Repetitions};
 use clew_search::mcts::{SearchConfig, Tree};
@@ -24,6 +24,8 @@ pub struct Engine {
     tree: Tree,
     cfg: SearchConfig,
     rng: Rng,
+    /// Search single steps (for nets trained that way, experiment E3).
+    single: bool,
 }
 
 fn err(e: impl std::fmt::Display) -> PyErr {
@@ -47,7 +49,13 @@ impl Engine {
             tree: Tree::new(),
             cfg: SearchConfig::default(),
             rng: Rng::new(seed),
+            single: false,
         }
+    }
+
+    fn set_single(&mut self, single: bool) {
+        self.single = single;
+        self.tree = Tree::new();
     }
 
     fn new_game(&mut self) {
@@ -121,6 +129,7 @@ impl Engine {
         batch: u32,
     ) -> PyResult<(String, f32, u64)> {
         let (start, reps) = self.clew_state();
+        let start = start.with_single(self.single);
         if start.is_terminal() {
             return Err(err("the game is over"));
         }
@@ -171,15 +180,16 @@ impl Engine {
                     continue;
                 }
                 let k = leaves.len();
-                input.resize(k * INPUT_SIZE, 0.0);
+                let size = clew_core::encode::planes(self.single) * 64;
+                input.resize(k * size, 0.0);
                 for (j, &id) in leaves.iter().enumerate() {
                     let s = self.tree.nodes[id as usize].state;
                     let rep = !s.is_setup()
                         && reps.count(repetition_key(&s.start, s.side))
                             >= if s.turn == start.turn { 2 } else { 1 };
-                    encode(&s, rep, false, &mut input[j * INPUT_SIZE..(j + 1) * INPUT_SIZE]);
+                    encode(&s, rep, false, &mut input[j * size..(j + 1) * size]);
                 }
-                let arr = PyArray1::from_vec(py, input.clone()).reshape([k, NUM_PLANES, 8, 8])?;
+                let arr = PyArray1::from_vec(py, input.clone()).reshape([k, size / 64, 8, 8])?;
                 let out = evaluate.call1((arr,))?;
                 let (logits, values): (PyReadonlyArray2<f32>, PyReadonlyArray1<f32>) = out.extract()?;
                 let l = logits.as_slice().map_err(err)?;

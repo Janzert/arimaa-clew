@@ -15,12 +15,23 @@
 //! | 53 | the square the next setup piece goes on |
 //! | 54 | the position at the start of this turn has stood before |
 //! | 55 | constant 1 |
+//!
+//! Single-step mode (experiment E3) adds two planes:
+//!
+//! | 56 | the square a pending push must be finished on |
+//! | 57 | the square a pull may follow into |
 
 use crate::board::{Board, NKINDS};
 use crate::state::{Phase, State};
 
 pub const NUM_PLANES: usize = 56;
 pub const INPUT_SIZE: usize = NUM_PLANES * 64;
+pub const NUM_PLANES_SINGLE: usize = 58;
+
+/// Input planes for states of a mode.
+pub fn planes(single: bool) -> usize {
+    if single { NUM_PLANES_SINGLE } else { NUM_PLANES }
+}
 
 fn put_board(out: &mut [f32], plane: usize, board: &Board, mirror: bool) {
     for c in 0..2 {
@@ -44,7 +55,7 @@ fn fill(out: &mut [f32], plane: usize) {
 /// west if `mirror`. `repeated` says whether the turn's starting position
 /// stood before in the game.
 pub fn encode(state: &State, repeated: bool, mirror: bool, out: &mut [f32]) {
-    assert_eq!(out.len(), INPUT_SIZE);
+    assert_eq!(out.len(), planes(state.single) * 64);
     out.fill(0.0);
     put_board(out, 0, &state.board, mirror);
     match state.phase {
@@ -65,4 +76,12 @@ pub fn encode(state: &State, repeated: bool, mirror: bool, out: &mut [f32]) {
         fill(out, 54);
     }
     fill(out, 55);
+    if state.single {
+        for (plane, sq) in [(56, state.push_to), (57, state.pull_from)] {
+            if sq != crate::state::NO_SQ {
+                let sq = sq as usize;
+                out[plane * 64 + if mirror { sq ^ 7 } else { sq }] = 1.0;
+            }
+        }
+    }
 }

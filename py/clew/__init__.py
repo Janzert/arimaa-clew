@@ -10,6 +10,7 @@ from ._core import (  # noqa: F401
     MOVE_PLANES,
     NUM_ACTIONS,
     NUM_PLANES,
+    NUM_PLANES_SINGLE,
     POLICY_PLANES,
     SelfPlay,
     describe_action,

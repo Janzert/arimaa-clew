@@ -233,3 +233,60 @@ fn state_from_a_howdah_game_matches_clews() {
         }
     }
 }
+
+/// Single-step mode reaches exactly the same set of turns.
+fn clew_finals_single(state: &State) -> HashSet<String> {
+    clew_finals(&state.with_single(true))
+}
+
+#[test]
+fn single_step_unique_moves_agree_with_turn_builder() {
+    let mut rng = Rng(31337);
+    let mut checked = 0;
+    'games: for _ in 0..40 {
+        let mut game = Game::new(200);
+        while !game.state.is_terminal() {
+            if game.state.is_turn_start() && rng.below(6) == 0 {
+                let pos = to_position(&game.state.board, game.state.side);
+                let theirs = reference_finals(&pos);
+                let ours = clew_finals_single(&game.state);
+                assert_eq!(ours, theirs, "single steps from {}", pos.to_short_string());
+                checked += 1;
+                if checked >= 50 {
+                    break 'games;
+                }
+            }
+            let Some((a, next)) = random_action(&game, &mut rng) else { break };
+            game.advance(a, next);
+        }
+    }
+    assert!(checked >= 30);
+}
+
+#[test]
+fn single_step_games_agree_with_howdah() {
+    let mut rng = Rng(2718);
+    for g in 0..150 {
+        let mut game = Game::new(300);
+        game.set_single(true);
+        let mut reference = howdah_arimaa::Game::new();
+        let mut moves_seen = 0;
+        while !game.state.is_terminal() {
+            let Some((a, next)) = random_action(&game, &mut rng) else {
+                panic!("game {g}: stuck\n{}", game.state.board.diagram());
+            };
+            game.advance(a, next);
+            if game.moves.len() > moves_seen {
+                moves_seen = game.moves.len();
+                let notation = game.notation().pop().unwrap();
+                let result = reference.play_notation(&notation).unwrap_or_else(|e| {
+                    panic!("game {g}: howdah refused {notation:?}: {e}\n{}", game.record())
+                });
+                assert_eq!(&to_position(&game.state.board, game.state.side), reference.current_position());
+                if let (Some(o), Some(r)) = (game.state.outcome, result) {
+                    assert_eq!(o.winner, Some(r.winner), "game {g}");
+                }
+            }
+        }
+    }
+}
