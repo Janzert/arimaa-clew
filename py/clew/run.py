@@ -19,7 +19,7 @@ import torch
 
 from . import SelfPlay
 from .data import FIELDS, Window, _concat, make_batch, save_shard
-from .model import Net, NetConfig, count_flops
+from .model import GraphedInference, Net, NetConfig, count_flops
 from .train import LossWeights, make_optimizer, train_step
 
 DEFAULTS = {
@@ -50,7 +50,7 @@ def log(msg):
     print(time.strftime("%H:%M:%S"), msg, flush=True)
 
 
-def generate(sps, model, device, want):
+def generate(sps, model, device, want, graphs=None):
     """Plays until `want` records have come out; returns them merged.
 
     `sps` is two SelfPlay groups: while the GPU evaluates one group's batch
@@ -69,8 +69,7 @@ def generate(sps, model, device, want):
                     f"mean turns {st['turns'] / max(1, st['games']):.0f}")
             for g, sp in enumerate(sps):
                 if inflight[g] is not None:
-                    p, v = inflight[g]
-                    sp.submit(p.float().cpu().numpy(), torch.tanh(v).float().cpu().numpy())
+                    sp.submit(*fetch(inflight[g], graphs, g))
                     inflight[g] = None
                     recs = sp.take_records()
                     if len(recs["z"]):
@@ -78,12 +77,25 @@ def generate(sps, model, device, want):
                         n += len(recs["z"])
                 x = sp.fill_batch()
                 if len(x):
-                    inflight[g] = model(torch.from_numpy(x).to(device, non_blocking=True))
+                    inflight[g] = launch(model, graphs, g, x, device)
         for g, sp in enumerate(sps):
             if inflight[g] is not None:
-                p, v = inflight[g]
-                sp.submit(p.float().cpu().numpy(), torch.tanh(v).float().cpu().numpy())
+                sp.submit(*fetch(inflight[g], graphs, g))
     return _concat(parts)
+
+
+def launch(model, graphs, g, x, device):
+    if graphs is not None:
+        graphs[g].launch(x)
+        return True
+    return model(torch.from_numpy(x).to(device, non_blocking=True))
+
+
+def fetch(handle, graphs, g):
+    if graphs is not None:
+        return graphs[g].fetch()
+    p, v = handle
+    return p.float().cpu().numpy(), torch.tanh(v).float().cpu().numpy()
 
 
 def combined_stats(sps):
@@ -139,13 +151,16 @@ def main(argv=None):
     half = max(1, spc.pop("games") // 2)
     sps = [SelfPlay(games=half, seed=cfg["seed"] * 1000 + st["generation"] * 2 + g, **spc) for g in (0, 1)]
     window = Window(os.path.join(args.run_dir, "shards"))
+    graphs = None
+    if device == "cuda" and cfg.get("cuda_graphs", True):
+        graphs = [GraphedInference(model, half, device) for _ in sps]
     t_start = time.time()
     ledger = open(os.path.join(args.run_dir, "ledger.jsonl"), "a")
     while True:
         t0 = time.time()
         evals0 = sum(sp.stats()["evals"] for sp in sps)
         games0 = sum(sp.stats()["games"] for sp in sps)
-        recs = generate(sps, model, device, tc["shard_samples"])
+        recs = generate(sps, model, device, tc["shard_samples"], graphs)
         stats = combined_stats(sps)
         n = len(recs["z"])
         evals = stats["evals"] - evals0

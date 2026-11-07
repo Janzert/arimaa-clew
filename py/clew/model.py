@@ -157,3 +157,45 @@ def count_flops(model: Net, aux: bool) -> int:
     for h in hooks:
         h.remove()
     return 2 * macs
+
+
+class GraphedInference:
+    """The policy and value heads at a fixed batch size, captured as a CUDA
+    graph: one replay instead of a Python call per layer. The graph reads
+    the model's parameters in place, so training the model updates it.
+
+    ``launch(x)`` copies a batch (up to ``batch`` positions) in and starts
+    the replay; ``fetch()`` waits and returns (logits, values) as NumPy for
+    the positions given."""
+
+    def __init__(self, model, batch, device):
+        self.model, self.batch, self.device = model, batch, device
+        self.x = torch.zeros(batch, NUM_PLANES, 8, 8, device=device)
+        self.capture()
+
+    def capture(self):
+        self.model.eval()
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s), torch.inference_mode():
+            for _ in range(3):
+                self.model(self.x)
+        torch.cuda.current_stream().wait_stream(s)
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.inference_mode(), torch.cuda.graph(self.graph):
+            p, v = self.model(self.x)
+            self.p, self.v = p, torch.tanh(v)
+        self.n = 0
+
+    def launch(self, x_np):
+        n = len(x_np)
+        assert n <= self.batch
+        self.x[:n].copy_(torch.from_numpy(x_np))
+        if n < self.batch:
+            self.x[n:].zero_()
+        self.graph.replay()
+        self.n = n
+
+    def fetch(self):
+        n = self.n
+        return self.p[:n].cpu().numpy(), self.v[:n].cpu().numpy()
