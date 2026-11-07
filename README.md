@@ -17,6 +17,9 @@ his way back out of the labyrinth.
 Early: the pieces of the training loop work end to end, and the first
 runs are under way. Nothing is tuned yet.
 
+See [docs/DESIGN.md](docs/DESIGN.md) for the design, the compute accounting
+and the experiments.
+
 - **`crates/clew-core`**: the rules, over a bitboard seen from the side
   to move. A turn is a sequence of *atomic actions* (a step, a whole
   push, a whole pull, or pass), so every search node is a state a turn
