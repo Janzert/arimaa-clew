@@ -199,13 +199,21 @@ impl Arena {
             };
             let tree = &mut slot.trees[p];
             if !prepared && tree.root_node().evaluated {
-                tree.prepare_root(&self.cfg.search, false, &mut self.rng);
+                if self.cfg.search.gumbel {
+                    // Noise only for setups, for variety.
+                    let noise = if state.is_setup() { 1.0 } else { 0.0 };
+                    tree.prepare_gumbel_root(&self.cfg.search, budget, noise, &mut self.rng);
+                } else {
+                    tree.prepare_root(&self.cfg.search, false, &mut self.rng);
+                }
                 slot.decision = Some((done, budget, true));
                 continue;
             }
             if prepared && done >= budget {
                 let root = tree.root_node();
-                let pick = if state.is_setup() {
+                let pick = if self.cfg.search.gumbel {
+                    tree.gumbel_choice(&self.cfg.search)
+                } else if state.is_setup() {
                     let w: Vec<f64> =
                         root.edges.iter().map(|e| (e.n as f64).powf(1.0 / self.cfg.setup_temp)).collect();
                     self.rng.weighted(&w)

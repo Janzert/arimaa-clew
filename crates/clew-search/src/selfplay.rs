@@ -186,7 +186,11 @@ impl Slot {
                 continue;
             };
             if !d.prepared && self.tree.root_node().evaluated {
-                self.tree.prepare_root(&cfg.search, d.full, &mut self.rng);
+                if cfg.search.gumbel {
+                    self.tree.prepare_gumbel_root(&cfg.search, d.budget, 1.0, &mut self.rng);
+                } else {
+                    self.tree.prepare_root(&cfg.search, d.full, &mut self.rng);
+                }
                 d.prepared = true;
                 self.decision = Some(d);
             }
@@ -237,7 +241,11 @@ impl Slot {
         let root = self.tree.root_node();
         let root_q = root.q;
         if d.full {
-            let policy = self.tree.policy_target(&cfg.search);
+            let policy = if cfg.search.gumbel {
+                self.tree.gumbel_policy_target(&cfg.search)
+            } else {
+                self.tree.policy_target(&cfg.search)
+            };
             let total: f32 = policy.iter().map(|p| p.1).sum();
             let mut surprise = 0.0;
             for &(idx, n) in &policy {
@@ -256,9 +264,15 @@ impl Slot {
             });
         }
         self.root_qs.push((root_q, state.side));
-        // Choose by visits^(1/T).
-        let weights: Vec<f64> = root.edges.iter().map(|e| (e.n as f64).powf(1.0 / temp.max(0.01))).collect();
-        let pick = if weights.iter().sum::<f64>() > 0.0 { self.rng.weighted(&weights) } else { 0 };
+        let pick = if cfg.search.gumbel {
+            // The Gumbel noise already chose with exploration.
+            self.tree.gumbel_choice(&cfg.search)
+        } else {
+            // Choose by visits^(1/T).
+            let weights: Vec<f64> =
+                root.edges.iter().map(|e| (e.n as f64).powf(1.0 / temp.max(0.01))).collect();
+            if weights.iter().sum::<f64>() > 0.0 { self.rng.weighted(&weights) } else { 0 }
+        };
         let action = root.edges[pick].action;
         let next = state.play(action, &self.game.reps).expect("legal");
         self.played.push((action.index() as u16, state.side, state.turn));

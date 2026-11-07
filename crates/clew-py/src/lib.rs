@@ -145,7 +145,8 @@ impl SelfPlay {
         games = 256, full_visits = 400, fast_visits = 80, full_fraction = 0.25, turn_cap = 300,
         temp_start = 0.8, temp_end = 0.2, temp_halflife = 8.0, temp_setup = 1.0, random_mirror = true,
         c_puct = 1.1, fpu_reduction = 0.2, root_fpu_reduction = 0.0, dirichlet_total_alpha = 10.0,
-        noise_fraction = 0.25, root_policy_temp = 1.1, forced_k = 2.0, max_nodes = 5000, seed = 1,
+        noise_fraction = 0.25, root_policy_temp = 1.1, forced_k = 2.0, max_nodes = 5000,
+        gumbel = false, gumbel_m = 16, c_visit = 50.0, c_scale = 0.1, seed = 1,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -167,6 +168,10 @@ impl SelfPlay {
         root_policy_temp: f32,
         forced_k: f32,
         max_nodes: usize,
+        gumbel: bool,
+        gumbel_m: usize,
+        c_visit: f32,
+        c_scale: f32,
         seed: u64,
     ) -> SelfPlay {
         let search = SearchConfig {
@@ -178,6 +183,10 @@ impl SelfPlay {
             root_policy_temp,
             forced_k,
             max_nodes,
+            gumbel,
+            gumbel_m,
+            c_visit,
+            c_scale,
         };
         let cfg = SelfPlayConfig {
             games,
@@ -251,7 +260,8 @@ struct Arena {
 #[pymethods]
 impl Arena {
     #[new]
-    #[pyo3(signature = (games, visits0, visits1, parallel = 128, turn_cap = 300, setup_temp = 1.0, seed = 1))]
+    #[pyo3(signature = (games, visits0, visits1, parallel = 128, turn_cap = 300, setup_temp = 1.0, gumbel = false, seed = 1))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         games: usize,
         visits0: u32,
@@ -259,6 +269,7 @@ impl Arena {
         parallel: usize,
         turn_cap: u32,
         setup_temp: f64,
+        gumbel: bool,
         seed: u64,
     ) -> Arena {
         let cfg = clew_search::arena::ArenaConfig {
@@ -267,7 +278,7 @@ impl Arena {
             visits: [visits0, visits1],
             turn_cap,
             setup_temp,
-            search: SearchConfig::default(),
+            search: SearchConfig { gumbel, ..SearchConfig::default() },
             seed,
         };
         Arena { inner: clew_search::arena::Arena::new(cfg) }

@@ -7,14 +7,31 @@ use clew_search::selfplay::{SelfPlay, SelfPlayConfig};
 
 #[test]
 fn records_have_sane_targets() {
-    let cfg = SelfPlayConfig {
+    check(SelfPlayConfig {
         games: 8,
         full_visits: 40,
         fast_visits: 10,
         turn_cap: 80,
         seed: 5,
         ..Default::default()
+    });
+}
+
+#[test]
+fn gumbel_records_have_sane_targets() {
+    let mut cfg = SelfPlayConfig {
+        games: 8,
+        full_visits: 16,
+        fast_visits: 8,
+        turn_cap: 80,
+        seed: 6,
+        ..Default::default()
     };
+    cfg.search.gumbel = true;
+    check(cfg);
+}
+
+fn check(cfg: SelfPlayConfig) {
     let mut sp = SelfPlay::new(cfg);
     let mut records = Vec::new();
     while sp.games_finished < 12 {

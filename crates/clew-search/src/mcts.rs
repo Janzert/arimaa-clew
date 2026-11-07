@@ -35,6 +35,13 @@ pub struct SearchConfig {
     pub forced_k: f32,
     /// Nodes kept before the tree is pruned to what the root reaches.
     pub max_nodes: usize,
+    /// Gumbel search (Danihelka et al. 2022) instead of PUCT: Gumbel-top-m
+    /// sampling and sequential halving at the root, the deterministic
+    /// completed-Q rule below it, and the completed-Q policy target.
+    pub gumbel: bool,
+    pub gumbel_m: usize,
+    pub c_visit: f32,
+    pub c_scale: f32,
 }
 
 impl Default for SearchConfig {
@@ -48,6 +55,10 @@ impl Default for SearchConfig {
             root_policy_temp: 1.1,
             forced_k: 2.0,
             max_nodes: 5_000,
+            gumbel: false,
+            gumbel_m: 16,
+            c_visit: 50.0,
+            c_scale: 0.1,
         }
     }
 }
@@ -111,6 +122,42 @@ pub struct Tree {
     pending: u32,
     /// Forced playouts at the root (full searches).
     pub forced: bool,
+    /// The root's Gumbel state, in Gumbel mode.
+    gumbel: Option<GumbelRoot>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct GumbelRoot {
+    /// Gumbel noise per root edge (zero when not exploring).
+    g: Vec<f32>,
+    /// The visit count the next root simulation's action must have
+    /// (sequential halving's schedule).
+    schedule: Vec<u32>,
+    sims: usize,
+}
+
+/// mctx's `get_sequence_of_considered_visits`: sequential halving over `m`
+/// actions with `n` simulations.
+fn halving_schedule(m: usize, n: usize) -> Vec<u32> {
+    if m <= 1 {
+        return (0..n as u32).collect();
+    }
+    let log2max = (m as f64).log2().ceil() as usize;
+    let mut seq = Vec::with_capacity(n);
+    let mut visits = vec![0u32; m];
+    let mut considered = m;
+    while seq.len() < n {
+        let extra = (n / (log2max * considered)).max(1);
+        for _ in 0..extra {
+            seq.extend_from_slice(&visits[..considered]);
+            for v in &mut visits[..considered] {
+                *v += 1;
+            }
+        }
+        considered = (considered / 2).max(2);
+    }
+    seq.truncate(n);
+    seq
 }
 
 fn puct(q: f32, prior: f32, n: u32, sqrt_total: f32, c: f32) -> f32 {
@@ -136,6 +183,7 @@ impl Tree {
     /// Makes `state` the root, keeping what's known about it. Prunes the tree
     /// to the nodes the root reaches when it has grown past `max_nodes`.
     pub fn set_root(&mut self, state: State, reps: &impl Repetitions, max_nodes: usize) {
+        self.gumbel = None;
         self.root = self.node_for(state);
         // The node may come from a transposition with a different history,
         // and the game's history has grown since it was expanded: drop
@@ -253,7 +301,14 @@ impl Tree {
         }
     }
 
-    fn select(&self, id: u32, is_root: bool, cfg: &SearchConfig) -> usize {
+    fn select(&mut self, id: u32, is_root: bool, cfg: &SearchConfig) -> usize {
+        if cfg.gumbel {
+            return if is_root && self.gumbel.is_some() {
+                self.select_gumbel_root(cfg)
+            } else {
+                self.select_gumbel(id, cfg)
+            };
+        }
         let node = &self.nodes[id as usize];
         let total: u32 = node.edges.iter().map(|e| e.n).sum();
         let sqrt_total = (total.max(1) as f32).sqrt();
@@ -284,6 +339,144 @@ impl Tree {
             }
         }
         best
+    }
+
+    /// Completed Q-values of a node's edges (parent's view): the child's
+    /// value where visited, else the mixed value v_mix.
+    fn completed_q(&self, id: u32) -> Vec<f32> {
+        let node = &self.nodes[id as usize];
+        let mut total_n = 0u32;
+        let mut weighted = 0.0;
+        let mut visited_p = 0.0;
+        let visited: Vec<bool> = node
+            .edges
+            .iter()
+            .map(|e| e.n > 0 && e.child != NONE && self.nodes[e.child as usize].evaluated)
+            .collect();
+        for (e, &v) in node.edges.iter().zip(&visited) {
+            if v {
+                total_n += e.n;
+                weighted += e.prior * self.child_q(e);
+                visited_p += e.prior;
+            }
+        }
+        let v_mix = if visited_p > 0.0 {
+            (node.u + total_n as f32 * weighted / visited_p) / (total_n as f32 + 1.0)
+        } else {
+            node.u
+        };
+        node.edges.iter().zip(&visited).map(|(e, &v)| if v { self.child_q(e) } else { v_mix }).collect()
+    }
+
+    /// σ(q) of the Gumbel paper, with values mapped from [-1, 1] to [0, 1].
+    fn sigma(cfg: &SearchConfig, max_n: u32, q: f32) -> f32 {
+        (cfg.c_visit + max_n as f32) * cfg.c_scale * (q + 1.0) * 0.5
+    }
+
+    /// Logits plus σ(completed Q): the improved policy's logits.
+    fn improved_logits(&self, id: u32, cfg: &SearchConfig) -> Vec<f32> {
+        let node = &self.nodes[id as usize];
+        let max_n = node.edges.iter().map(|e| e.n).max().unwrap_or(0);
+        let cq = self.completed_q(id);
+        node.edges.iter().zip(cq).map(|(e, q)| e.logit + Self::sigma(cfg, max_n, q)).collect()
+    }
+
+    /// Below the root: argmax of π'(a) − N(a)/(1 + ΣN).
+    fn select_gumbel(&self, id: u32, cfg: &SearchConfig) -> usize {
+        let logits = self.improved_logits(id, cfg);
+        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = logits.iter().map(|l| (l - max).exp()).collect();
+        let sum: f32 = exps.iter().sum();
+        let node = &self.nodes[id as usize];
+        let total: u32 = node.edges.iter().map(|e| e.n).sum();
+        let mut best = 0;
+        let mut best_score = f32::NEG_INFINITY;
+        for (i, e) in node.edges.iter().enumerate() {
+            let score = exps[i] / sum - e.n as f32 / (1.0 + total as f32);
+            if score > best_score {
+                best_score = score;
+                best = i;
+            }
+        }
+        best
+    }
+
+    /// At the root: sequential halving over the Gumbel-top-m actions.
+    fn select_gumbel_root(&mut self, cfg: &SearchConfig) -> usize {
+        let root = self.root;
+        let logits = self.improved_logits(root, cfg);
+        let gr = self.gumbel.as_mut().unwrap();
+        let node = &self.nodes[root as usize];
+        let max_n = node.edges.iter().map(|e| e.n).max().unwrap_or(0);
+        let target = gr.schedule.get(gr.sims).copied().unwrap_or(max_n);
+        gr.sims += 1;
+        let mut best = None;
+        for (i, e) in node.edges.iter().enumerate() {
+            if e.n != target {
+                continue;
+            }
+            let score = gr.g[i] + logits[i];
+            if best.is_none_or(|(_, b)| score > b) {
+                best = Some((i, score));
+            }
+        }
+        // Past the schedule (or after edges were dropped): the best of the
+        // most visited.
+        best.map_or_else(|| self.gumbel_choice(cfg), |(i, _)| i)
+    }
+
+    /// The Gumbel search's choice: the most visited actions' best
+    /// g + logit + σ(q̂).
+    pub fn gumbel_choice(&self, cfg: &SearchConfig) -> usize {
+        let root = self.root_node();
+        let logits = self.improved_logits(self.root, cfg);
+        let max_n = root.edges.iter().map(|e| e.n).max().unwrap_or(0);
+        let g = self.gumbel.as_ref().map(|gr| &gr.g);
+        let mut best = 0;
+        let mut best_score = f32::NEG_INFINITY;
+        for (i, e) in root.edges.iter().enumerate() {
+            if e.n != max_n {
+                continue;
+            }
+            let score = g.map_or(0.0, |g| g.get(i).copied().unwrap_or(0.0)) + logits[i];
+            if score > best_score {
+                best_score = score;
+                best = i;
+            }
+        }
+        best
+    }
+
+    /// Prepares a Gumbel search at the (evaluated) root: priors at
+    /// temperature 1, Gumbel noise (scale `noise`, 0 to play best), and the
+    /// halving schedule for `budget` simulations.
+    pub fn prepare_gumbel_root(&mut self, cfg: &SearchConfig, budget: u32, noise: f32, rng: &mut Rng) {
+        self.forced = false;
+        let root = &mut self.nodes[self.root as usize];
+        set_priors(&mut root.edges, 1.0);
+        let k = root.edges.len();
+        let g = (0..k)
+            .map(|_| {
+                let u = rng.uniform().clamp(1e-12, 1.0 - 1e-12);
+                noise * (-(-u.ln()).ln()) as f32
+            })
+            .collect();
+        let m = cfg.gumbel_m.min(k);
+        self.gumbel = Some(GumbelRoot { g, schedule: halving_schedule(m, budget as usize), sims: 0 });
+    }
+
+    /// The Gumbel search's policy target: softmax(logits + σ(completed Q))
+    /// over the root's legal actions.
+    pub fn gumbel_policy_target(&self, cfg: &SearchConfig) -> Vec<(u16, f32)> {
+        let root = self.root_node();
+        if root.terminal.is_some() {
+            return root.edges.iter().take(1).map(|e| (e.action.index() as u16, 1.0)).collect();
+        }
+        let logits = self.improved_logits(self.root, cfg);
+        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = logits.iter().map(|l| (l - max).exp()).collect();
+        let sum: f32 = exps.iter().sum();
+        root.edges.iter().zip(exps).map(|(e, x)| (e.action.index() as u16, x / sum)).collect()
     }
 
     /// The child's value from the parent's view.
@@ -374,6 +567,7 @@ impl Tree {
     /// Prepares the (evaluated) root for a search: its priors at the root
     /// temperature, with Dirichlet noise for full searches.
     pub fn prepare_root(&mut self, cfg: &SearchConfig, full: bool, rng: &mut Rng) {
+        self.gumbel = None;
         self.forced = full;
         let root = &mut self.nodes[self.root as usize];
         let temp = if full { cfg.root_policy_temp } else { 1.0 };
@@ -463,6 +657,45 @@ fn set_priors(edges: &mut [Edge], temp: f32) {
 mod tests {
     use super::*;
     use clew_core::{Game, NUM_ACTIONS};
+
+    #[test]
+    fn halving_schedule_matches_mctx() {
+        assert_eq!(halving_schedule(4, 8), vec![0, 0, 0, 0, 1, 1, 2, 2]);
+        assert_eq!(halving_schedule(1, 3), vec![0, 1, 2]);
+        let s = halving_schedule(16, 64);
+        assert_eq!(s.len(), 64);
+        assert_eq!(&s[..16], &[0; 16]);
+    }
+
+    #[test]
+    fn gumbel_search_finds_a_goal_with_a_blind_network() {
+        use clew_core::convert::from_position;
+        use howdah_arimaa::{Color, Position};
+        let ranks =
+            ["      r ", "        ", "R       ", "        ", "    e   ", "        ", "        ", "     ERR"];
+        let pos = Position::from_short_string(Color::Gold, &format!("[{}]", ranks.concat())).unwrap();
+        let game = Game::from_state(State::at_turn_start(from_position(&pos), Color::Gold), 0);
+        let cfg = SearchConfig { gumbel: true, ..SearchConfig::default() };
+        let mut tree = Tree::new();
+        tree.set_root(game.state, &game.reps, cfg.max_nodes);
+        let logits = vec![0.0; NUM_ACTIONS];
+        let mut rng = Rng::new(3);
+        let mut prepared = false;
+        for _ in 0..200 {
+            if !prepared && tree.root_node().evaluated {
+                tree.prepare_gumbel_root(&cfg, 199, 1.0, &mut rng);
+                prepared = true;
+            }
+            if let Playout::Evaluate(_) = tree.playout(&game.reps, &cfg) {
+                tree.expand(&game.reps, &logits, 0.0);
+            }
+        }
+        let best = tree.gumbel_choice(&cfg);
+        assert_eq!(tree.root_node().edges[best].action, Action::Step { from: 40, dir: clew_core::Dir::N });
+        let target = tree.gumbel_policy_target(&cfg);
+        let sum: f32 = target.iter().map(|t| t.1).sum();
+        assert!((sum - 1.0).abs() < 1e-4);
+    }
 
     /// A search with a uniform policy and zero values must still find a
     /// goal in one: the terminal win dominates.

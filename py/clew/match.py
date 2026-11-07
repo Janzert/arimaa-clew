@@ -40,8 +40,8 @@ def elo(score):
     return -400 * math.log10(1 / score - 1)
 
 
-def play(nets, games, visits, device, parallel=128, seed=1, turn_cap=300):
-    arena = Arena(games, visits[0], visits[1], parallel=parallel, turn_cap=turn_cap, seed=seed)
+def play(nets, games, visits, device, parallel=128, seed=1, turn_cap=300, gumbel=False):
+    arena = Arena(games, visits[0], visits[1], parallel=parallel, turn_cap=turn_cap, gumbel=gumbel, seed=seed)
     results = []
     with torch.inference_mode():
         while not arena.done():
@@ -80,12 +80,14 @@ def main(argv=None):
     ap.add_argument("--parallel", type=int, default=128)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--records")
+    ap.add_argument("--gumbel", action="store_true", help="search both sides with Gumbel")
     args = ap.parse_args(argv)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     torch.backends.cudnn.benchmark = True
     nets = [load(args.a, device), load(args.b, device)]
     t = time.time()
-    results = play(nets, args.games, (args.visits, args.visits_b or args.visits), device, args.parallel, args.seed)
+    results = play(nets, args.games, (args.visits, args.visits_b or args.visits), device, args.parallel,
+                   args.seed, gumbel=args.gumbel)
     s, (e, lo, hi) = summarize(results)
     reasons = {}
     for _, _, _, r, _, _ in results:
