@@ -40,8 +40,11 @@ pub struct SelfPlayConfig {
     /// at the turn's temperature compounds into random turns (and many
     /// early passes), so later steps are chosen nearly greedily.
     pub temp_midturn: f64,
-    /// The Gumbel noise scale for decisions after a turn's first (1 at the
-    /// first), for the same reason.
+    /// The Gumbel noise scale for decisions after a turn's first. Below 1
+    /// it let a low-simulation run collapse (its targets follow the prior,
+    /// and the noise is what keeps other actions in play): 0.25 took pass
+    /// one step into a turn from 5% to 89% of top targets in 18
+    /// generations. So 1, as in the paper.
     pub gumbel_midturn_noise: f32,
     /// Evaluate a random half of positions mirrored east to west.
     pub random_mirror: bool,
@@ -67,7 +70,7 @@ impl Default for SelfPlayConfig {
             temp_halflife: 8.0,
             temp_setup: 1.0,
             temp_midturn: 0.1,
-            gumbel_midturn_noise: 0.25,
+            gumbel_midturn_noise: 1.0,
             random_mirror: true,
             single: false,
             features: false,

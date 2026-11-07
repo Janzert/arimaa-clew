@@ -151,7 +151,7 @@ impl SelfPlay {
     #[new]
     #[pyo3(signature = (
         games = 256, full_visits = 400, fast_visits = 80, full_fraction = 0.25, turn_cap = 300, cap_score = false,
-        temp_start = 0.8, temp_end = 0.2, temp_halflife = 8.0, temp_setup = 1.0, temp_midturn = 0.1, gumbel_midturn_noise = 0.25,
+        temp_start = 0.8, temp_end = 0.2, temp_halflife = 8.0, temp_setup = 1.0, temp_midturn = 0.1, gumbel_midturn_noise = 1.0,
         random_mirror = true, single = false, features = false,
         c_puct = 1.1, fpu_reduction = 0.2, root_fpu_reduction = 0.0, dirichlet_total_alpha = 10.0,
         noise_fraction = 0.25, root_policy_temp = 1.1, forced_k = 2.0, max_nodes = 5000,
