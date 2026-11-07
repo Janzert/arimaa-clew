@@ -1,0 +1,159 @@
+"""The network: a preactivation ResNet with global pooling, a policy head over
+Clew's action planes, a value head, and the auxiliary heads.
+
+Inference (self-play) runs only the policy and value heads
+(``forward(x, aux=False)``); training runs them all.
+"""
+
+from dataclasses import dataclass, asdict
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from . import NUM_PLANES, POLICY_PLANES
+
+# Classes per square for the future-board heads: empty, then our six kinds,
+# then theirs.
+BOARD_CLASSES = 13
+
+
+@dataclass
+class NetConfig:
+    blocks: int = 6
+    channels: int = 64
+    # Every `gpool_every`-th block adds a global-pooling bias (KataGo).
+    gpool_every: int = 3
+    gpool_channels: int = 16
+    head_channels: int = 32
+    value_hidden: int = 64
+
+    def to_dict(self):
+        return asdict(self)
+
+
+class GlobalPool(nn.Module):
+    """Mean and max over the board for each channel: (B, C) -> (B, 2C)."""
+
+    def forward(self, x):
+        return torch.cat([x.mean(dim=(2, 3)), x.amax(dim=(2, 3))], dim=1)
+
+
+class Block(nn.Module):
+    def __init__(self, c, gpool_c=0):
+        super().__init__()
+        self.bn1 = nn.BatchNorm2d(c)
+        self.conv1 = nn.Conv2d(c, c, 3, padding=1, bias=False)
+        self.bn2 = nn.BatchNorm2d(c)
+        self.conv2 = nn.Conv2d(c, c, 3, padding=1, bias=False)
+        self.gpool_c = gpool_c
+        if gpool_c:
+            self.gconv = nn.Conv2d(c, gpool_c, 3, padding=1, bias=False)
+            self.gbn = nn.BatchNorm2d(gpool_c)
+            self.pool = GlobalPool()
+            self.gfc = nn.Linear(2 * gpool_c, c)
+
+    def forward(self, x):
+        h = F.relu(self.bn1(x))
+        y = self.conv1(h)
+        if self.gpool_c:
+            g = F.relu(self.gbn(self.gconv(h)))
+            y = y + self.gfc(self.pool(g))[:, :, None, None]
+        y = self.conv2(F.relu(self.bn2(y)))
+        return x + y
+
+
+class Net(nn.Module):
+    def __init__(self, cfg: NetConfig):
+        super().__init__()
+        self.cfg = cfg
+        c, hc = cfg.channels, cfg.head_channels
+        self.stem = nn.Conv2d(NUM_PLANES, c, 3, padding=1, bias=False)
+        self.blocks = nn.Sequential(
+            *[
+                Block(c, cfg.gpool_channels if (i + 1) % cfg.gpool_every == 0 else 0)
+                for i in range(cfg.blocks)
+            ]
+        )
+        self.trunk_bn = nn.BatchNorm2d(c)
+        self.pool = GlobalPool()
+        # Policy: per-square logits for each action plane, pass from pooling.
+        self.p_conv = nn.Conv2d(c, hc, 1)
+        self.p_out = nn.Conv2d(hc, POLICY_PLANES, 1)
+        self.p_pass = nn.Linear(2 * hc, 1)
+        # Value: win logit (as tanh for [-1, 1]).
+        self.v_conv = nn.Conv2d(c, hc, 1)
+        self.v_fc = nn.Linear(2 * hc, cfg.value_hidden)
+        self.v_out = nn.Linear(cfg.value_hidden, 1)
+        # Auxiliary heads (training only).
+        self.soft_out = nn.Conv2d(hc, POLICY_PLANES, 1)
+        self.soft_pass = nn.Linear(2 * hc, 1)
+        self.opp_out = nn.Conv2d(hc, POLICY_PLANES, 1)
+        self.opp_pass = nn.Linear(2 * hc, 1)
+        # stv (3), turns left (1), reason (4), losses (12).
+        self.aux_fc = nn.Linear(cfg.value_hidden, 3 + 1 + 4 + 12)
+        self.board_conv = nn.Conv2d(c, hc, 1)
+        self.board_out = nn.Conv2d(hc, 2 * BOARD_CLASSES, 1)
+
+    def trunk(self, x):
+        return F.relu(self.trunk_bn(self.blocks(self.stem(x))))
+
+    @staticmethod
+    def _policy(h, pooled, out, pass_fc):
+        p = out(h).flatten(1)
+        return torch.cat([p, pass_fc(pooled)], dim=1)
+
+    def forward(self, x, aux=False):
+        t = self.trunk(x)
+        ph = F.relu(self.p_conv(t))
+        ppool = self.pool(ph)
+        policy = self._policy(ph, ppool, self.p_out, self.p_pass)
+        vh = F.relu(self.v_conv(t))
+        vhid = F.relu(self.v_fc(self.pool(vh)))
+        value = self.v_out(vhid).squeeze(1)
+        if not aux:
+            return policy, value
+        out = {"policy": policy, "value": value}
+        out["soft_policy"] = self._policy(ph, ppool, self.soft_out, self.soft_pass)
+        out["opp_policy"] = self._policy(ph, ppool, self.opp_out, self.opp_pass)
+        a = self.aux_fc(vhid)
+        out["stv"] = torch.tanh(a[:, 0:3])
+        out["turns_left"] = a[:, 3]
+        out["reason"] = a[:, 4:8]
+        out["losses"] = a[:, 8:20]
+        b = self.board_out(F.relu(self.board_conv(t)))
+        out["future"] = b[:, :BOARD_CLASSES]
+        out["final"] = b[:, BOARD_CLASSES:]
+        return out
+
+
+def count_flops(model: Net, aux: bool) -> int:
+    """Nominal FLOPs of one forward pass for one position: two per
+    multiply-add of each convolution (counted directly, whatever algorithm
+    the library uses) and linear layer."""
+    macs = 0
+
+    def conv_hook(m, inp, out):
+        nonlocal macs
+        k = m.kernel_size[0] * m.kernel_size[1]
+        macs += out.shape[2] * out.shape[3] * m.out_channels * (m.in_channels // m.groups) * k
+
+    def lin_hook(m, inp, out):
+        nonlocal macs
+        macs += m.in_features * m.out_features
+
+    hooks = []
+    for m in model.modules():
+        if isinstance(m, nn.Conv2d):
+            hooks.append(m.register_forward_hook(conv_hook))
+        elif isinstance(m, nn.Linear):
+            hooks.append(m.register_forward_hook(lin_hook))
+    was_training = model.training
+    model.eval()
+    dev = next(model.parameters()).device
+    with torch.no_grad():
+        model(torch.zeros(1, NUM_PLANES, 8, 8, device=dev), aux=aux)
+    model.train(was_training)
+    for h in hooks:
+        h.remove()
+    return 2 * macs

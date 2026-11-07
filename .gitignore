@@ -4,3 +4,5 @@ __pycache__/
 /py/.venv
 /runs
 /data
+/py/clew/*.so
+*.egg-info/

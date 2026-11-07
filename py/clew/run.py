@@ -1,0 +1,178 @@
+"""A training run: self-play and training in turns, on one GPU.
+
+    python -m clew.run RUN_DIR [--config CONFIG.json] [--max-hours H]
+
+RUN_DIR keeps ``config.json``, ``shards/`` (self-play records), ``nets/``
+(nets saved at log-spaced training compute), ``state.pt`` (the latest net
+and optimizer, to resume), and ``ledger.jsonl``: after each generation, the
+compute so far in nominal network FLOPs (self-play inference plus training,
+three times a forward pass per sample) with the losses and game stats.
+"""
+
+import argparse
+import json
+import os
+import time
+
+import numpy as np
+import torch
+
+from . import SelfPlay
+from .data import FIELDS, Window, _concat, make_batch, save_shard
+from .model import Net, NetConfig, count_flops
+from .train import LossWeights, make_optimizer, train_step
+
+DEFAULTS = {
+    "net": NetConfig().to_dict(),
+    "selfplay": {"games": 256, "full_visits": 200, "fast_visits": 40, "turn_cap": 300},
+    "train": {
+        "batch": 256,
+        "lr": 0.01,
+        "reuse": 4.0,
+        "q_mix": 0.5,
+        "shard_samples": 20000,
+        "min_samples": 20000,
+        "checkpoint_factor": 1.4,
+    },
+    "loss": LossWeights().to_dict(),
+    "seed": 1,
+}
+
+
+def merge(base, over):
+    out = dict(base)
+    for k, v in over.items():
+        out[k] = merge(base[k], v) if isinstance(v, dict) and isinstance(base.get(k), dict) else v
+    return out
+
+
+def log(msg):
+    print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+def generate(sp, model, device, want):
+    """Plays until `want` records have come out; returns them merged."""
+    parts, n = [], 0
+    model.eval()
+    with torch.inference_mode():
+        while n < want:
+            x = sp.fill_batch()
+            if len(x) == 0:
+                continue
+            p, v = model(torch.from_numpy(x).to(device))
+            sp.submit(p.float().cpu().numpy(), torch.tanh(v).float().cpu().numpy())
+            recs = sp.take_records()
+            if len(recs["z"]):
+                parts.append(recs)
+                n += len(recs["z"])
+    return _concat(parts)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("run_dir")
+    ap.add_argument("--config")
+    ap.add_argument("--max-hours", type=float, default=0)
+    ap.add_argument("--max-flops", type=float, default=0)
+    args = ap.parse_args(argv)
+    os.makedirs(os.path.join(args.run_dir, "shards"), exist_ok=True)
+    os.makedirs(os.path.join(args.run_dir, "nets"), exist_ok=True)
+    cfg_path = os.path.join(args.run_dir, "config.json")
+    if os.path.exists(cfg_path):
+        with open(cfg_path) as f:
+            cfg = json.load(f)
+    else:
+        cfg = DEFAULTS
+        if args.config:
+            with open(args.config) as f:
+                cfg = merge(DEFAULTS, json.load(f))
+        with open(cfg_path, "w") as f:
+            json.dump(cfg, f, indent=2)
+    tc, weights = cfg["train"], LossWeights(**cfg["loss"])
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    torch.manual_seed(cfg["seed"])
+    rng = np.random.default_rng(cfg["seed"])
+    model = Net(NetConfig(**cfg["net"])).to(device)
+    opt = make_optimizer(model, tc["lr"])
+    infer_flops = count_flops(model, aux=False)
+    train_flops = count_flops(model, aux=True)
+    st = {"generation": 0, "samples": 0, "evals": 0, "selfplay_flops": 0.0, "train_flops": 0.0,
+          "train_samples": 0, "next_checkpoint": 0.0, "games": 0}
+    state_path = os.path.join(args.run_dir, "state.pt")
+    if os.path.exists(state_path):
+        saved = torch.load(state_path, map_location=device, weights_only=False)
+        model.load_state_dict(saved["model"])
+        opt.load_state_dict(saved["opt"])
+        st = saved["st"]
+        log(f"resumed at generation {st['generation']}")
+    log(f"net {cfg['net']}: {infer_flops / 1e6:.1f} MFLOP per evaluation, {train_flops / 1e6:.1f} per training forward")
+    sp = SelfPlay(seed=cfg["seed"] * 1000 + st["generation"], **cfg["selfplay"])
+    window = Window(os.path.join(args.run_dir, "shards"))
+    t_start = time.time()
+    ledger = open(os.path.join(args.run_dir, "ledger.jsonl"), "a")
+    while True:
+        t0 = time.time()
+        evals0 = sp.stats()["evals"]
+        games0 = sp.stats()["games"]
+        recs = generate(sp, model, device, tc["shard_samples"])
+        stats = sp.stats()
+        n = len(recs["z"])
+        evals = stats["evals"] - evals0
+        st["evals"] += evals
+        st["selfplay_flops"] += evals * infer_flops
+        st["samples"] += n
+        st["games"] += stats["games"] - games0
+        save_shard(os.path.join(args.run_dir, "shards", f"{st['generation']:06d}.npz"), recs)
+        t1 = time.time()
+        terms_avg, steps = {}, 0
+        if st["samples"] >= tc["min_samples"]:
+            window.load(st["samples"])
+            steps = max(1, int(n * tc["reuse"] / tc["batch"]))
+            for _ in range(steps):
+                batch = make_batch(window, tc["batch"], rng, device, tc["q_mix"])
+                _, terms = train_step(model, opt, batch, weights)
+                for k, v in terms.items():
+                    terms_avg[k] = terms_avg.get(k, 0.0) + v / steps
+            st["train_samples"] += steps * tc["batch"]
+            st["train_flops"] += 3.0 * steps * tc["batch"] * train_flops
+        t2 = time.time()
+        st["generation"] += 1
+        total = st["selfplay_flops"] + st["train_flops"]
+        game_n = max(1, stats["games"] - games0)
+        entry = {
+            "generation": st["generation"],
+            "time": time.time(),
+            "flops": total,
+            "selfplay_flops": st["selfplay_flops"],
+            "train_flops": st["train_flops"],
+            "samples": st["samples"],
+            "games": st["games"],
+            "window": window.size if steps else 0,
+            "steps": steps,
+            "selfplay_s": t1 - t0,
+            "train_s": t2 - t1,
+            "evals_per_s": evals / max(t1 - t0, 1e-9),
+            "results": stats["results"],
+            "mean_turns": stats["turns"] / max(1, stats["games"]),
+            "games_this_gen": game_n,
+            "loss": terms_avg,
+        }
+        ledger.write(json.dumps(entry) + "\n")
+        ledger.flush()
+        lt = " ".join(f"{k}={v:.3f}" for k, v in terms_avg.items())
+        log(f"gen {st['generation']}: {n} samples, {game_n} games, {entry['evals_per_s']:.0f} evals/s, "
+            f"{total:.3e} FLOP, self-play {t1 - t0:.0f}s, train {steps} steps {t2 - t1:.0f}s; {lt}")
+        torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "st": st, "cfg": cfg}, state_path + ".tmp")
+        os.replace(state_path + ".tmp", state_path)
+        if steps and total >= st["next_checkpoint"]:
+            path = os.path.join(args.run_dir, "nets", f"net-{st['generation']:06d}-{total:.3e}.pt")
+            torch.save({"model": model.state_dict(), "cfg": cfg, "flops": total, "st": dict(st)}, path)
+            st["next_checkpoint"] = max(total, 1.0) * tc["checkpoint_factor"]
+        if args.max_hours and time.time() - t_start > args.max_hours * 3600:
+            break
+        if args.max_flops and total >= args.max_flops:
+            break
+
+
+if __name__ == "__main__":
+    main()

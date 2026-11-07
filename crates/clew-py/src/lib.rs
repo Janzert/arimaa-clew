@@ -1,0 +1,296 @@
+//! Python bindings: the self-play driver, the input encoder over stored
+//! records, and the constants the network needs.
+//!
+//! Records cross into Python as a dict of NumPy arrays (see
+//! [`records_to_dict`]); the encoder turns their stored states back into
+//! input planes, so training and self-play share one encoder.
+
+use clew_core::board::{Board, NKINDS};
+use clew_core::encode::{INPUT_SIZE, NUM_PLANES, encode};
+use clew_core::state::{Phase, State};
+use clew_core::{Action, NUM_ACTIONS};
+use clew_search::mcts::SearchConfig;
+use clew_search::record::Record;
+use clew_search::selfplay::{SelfPlay as Inner, SelfPlayConfig, mirror_table as mirror};
+use howdah_arimaa::Color;
+use numpy::ndarray::{Array1, Array2, Array3};
+use numpy::{IntoPyArray, PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::PyDict;
+
+/// Meta columns: steps left, setup placements (255 when moving), repeated,
+/// side (0 gold, 1 silver), reason.
+const META: usize = 8;
+
+fn board_words(b: &Board) -> [u64; 12] {
+    let mut w = [0u64; 12];
+    for c in 0..2 {
+        for k in 0..NKINDS {
+            w[c * NKINDS + k] = b.bb[c][k];
+        }
+    }
+    w
+}
+
+fn board_from_words(w: &[u64]) -> Board {
+    let mut b = Board::empty();
+    for c in 0..2 {
+        for k in 0..NKINDS {
+            b.bb[c][k] = w[c * NKINDS + k];
+            b.occ[c] |= w[c * NKINDS + k];
+        }
+    }
+    b.hash = b.compute_hash();
+    b
+}
+
+fn state_from_row(boards: &[u64], meta: &[u8], turn: u32) -> State {
+    let mut s = State::new();
+    s.board = board_from_words(&boards[0..12]);
+    s.start = board_from_words(&boards[12..24]);
+    s.prev = [board_from_words(&boards[24..36]), board_from_words(&boards[36..48])];
+    s.steps_left = meta[0];
+    s.phase = if meta[1] == 255 { Phase::Move } else { Phase::Setup { placed: meta[1] } };
+    s.side = if meta[3] == 0 { Color::Gold } else { Color::Silver };
+    s.turn = turn;
+    s
+}
+
+fn records_to_dict<'py>(py: Python<'py>, recs: &[Record]) -> PyResult<Bound<'py, PyDict>> {
+    let m = recs.len();
+    let p = recs.iter().map(|r| r.policy.len()).max().unwrap_or(1).max(1);
+    let mut boards = Array3::<u64>::zeros((m, 4, 12));
+    let mut meta = Array2::<u8>::zeros((m, META));
+    let mut turn = Array1::<u32>::zeros(m);
+    let mut pidx = Array2::<i16>::from_elem((m, p), -1);
+    let mut pval = Array2::<f32>::zeros((m, p));
+    let mut root_q = Array1::<f32>::zeros(m);
+    let mut z = Array1::<f32>::zeros(m);
+    let mut stv = Array2::<f32>::zeros((m, 3));
+    let mut turns_left = Array1::<f32>::zeros(m);
+    let mut future = Array2::<u64>::zeros((m, 12));
+    let mut final_board = Array2::<u64>::zeros((m, 12));
+    let mut losses = Array2::<u8>::zeros((m, 12));
+    let mut opp = Array1::<i32>::zeros(m);
+    let mut weight = Array1::<f32>::zeros(m);
+    for (i, r) in recs.iter().enumerate() {
+        let s = &r.state;
+        for (j, b) in [s.board, s.start, s.prev[0], s.prev[1]].iter().enumerate() {
+            for (k, w) in board_words(b).iter().enumerate() {
+                boards[[i, j, k]] = *w;
+            }
+        }
+        meta[[i, 0]] = s.steps_left;
+        meta[[i, 1]] = match s.phase {
+            Phase::Setup { placed } => placed,
+            Phase::Move => 255,
+        };
+        meta[[i, 2]] = r.repeated as u8;
+        meta[[i, 3]] = s.side.index() as u8;
+        meta[[i, 4]] = r.reason;
+        turn[i] = s.turn;
+        for (j, &(a, v)) in r.policy.iter().enumerate() {
+            pidx[[i, j]] = a as i16;
+            pval[[i, j]] = v;
+        }
+        root_q[i] = r.root_q;
+        z[i] = r.z;
+        for h in 0..3 {
+            stv[[i, h]] = r.stv[h];
+        }
+        turns_left[i] = r.turns_left;
+        for (k, w) in board_words(&r.future).iter().enumerate() {
+            future[[i, k]] = *w;
+        }
+        for (k, w) in board_words(&r.final_board).iter().enumerate() {
+            final_board[[i, k]] = *w;
+        }
+        for k in 0..12 {
+            losses[[i, k]] = r.losses[k];
+        }
+        opp[i] = r.opp_action;
+        weight[i] = r.weight;
+    }
+    let d = PyDict::new(py);
+    d.set_item("boards", boards.into_pyarray(py))?;
+    d.set_item("meta", meta.into_pyarray(py))?;
+    d.set_item("turn", turn.into_pyarray(py))?;
+    d.set_item("policy_idx", pidx.into_pyarray(py))?;
+    d.set_item("policy_p", pval.into_pyarray(py))?;
+    d.set_item("root_q", root_q.into_pyarray(py))?;
+    d.set_item("z", z.into_pyarray(py))?;
+    d.set_item("stv", stv.into_pyarray(py))?;
+    d.set_item("turns_left", turns_left.into_pyarray(py))?;
+    d.set_item("future", future.into_pyarray(py))?;
+    d.set_item("final", final_board.into_pyarray(py))?;
+    d.set_item("losses", losses.into_pyarray(py))?;
+    d.set_item("opp_action", opp.into_pyarray(py))?;
+    d.set_item("weight", weight.into_pyarray(py))?;
+    Ok(d)
+}
+
+/// Many self-play games at once; see clew_search::selfplay.
+#[pyclass(unsendable)]
+struct SelfPlay {
+    inner: Inner,
+}
+
+#[pymethods]
+impl SelfPlay {
+    #[new]
+    #[pyo3(signature = (
+        games = 256, full_visits = 400, fast_visits = 80, full_fraction = 0.25, turn_cap = 300,
+        temp_start = 0.8, temp_end = 0.2, temp_halflife = 8.0, temp_setup = 1.0, random_mirror = true,
+        c_puct = 1.1, fpu_reduction = 0.2, root_fpu_reduction = 0.0, dirichlet_total_alpha = 10.0,
+        noise_fraction = 0.25, root_policy_temp = 1.1, forced_k = 2.0, max_nodes = 20000, seed = 1,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        games: usize,
+        full_visits: u32,
+        fast_visits: u32,
+        full_fraction: f64,
+        turn_cap: u32,
+        temp_start: f64,
+        temp_end: f64,
+        temp_halflife: f64,
+        temp_setup: f64,
+        random_mirror: bool,
+        c_puct: f32,
+        fpu_reduction: f32,
+        root_fpu_reduction: f32,
+        dirichlet_total_alpha: f64,
+        noise_fraction: f32,
+        root_policy_temp: f32,
+        forced_k: f32,
+        max_nodes: usize,
+        seed: u64,
+    ) -> SelfPlay {
+        let search = SearchConfig {
+            c_puct,
+            fpu_reduction,
+            root_fpu_reduction,
+            dirichlet_total_alpha,
+            noise_fraction,
+            root_policy_temp,
+            forced_k,
+            max_nodes,
+        };
+        let cfg = SelfPlayConfig {
+            games,
+            search,
+            full_visits,
+            fast_visits,
+            full_fraction,
+            turn_cap,
+            temp_start,
+            temp_end,
+            temp_halflife,
+            temp_setup,
+            random_mirror,
+            seed,
+        };
+        SelfPlay { inner: Inner::new(cfg) }
+    }
+
+    /// Runs the games until each needs an evaluation; returns their input
+    /// planes, float32 (batch, planes, 8, 8).
+    fn fill_batch<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let b = py.detach(|| self.inner.fill_batch());
+        let v = self.inner.inputs().to_vec();
+        Ok(PyArray1::from_vec(py, v).reshape([b, NUM_PLANES, 8, 8])?.into_any())
+    }
+
+    /// Gives back the network's policy logits (batch, NUM_ACTIONS) and
+    /// values (batch,) in [-1, 1].
+    fn submit(
+        &mut self,
+        py: Python<'_>,
+        logits: PyReadonlyArray2<f32>,
+        values: PyReadonlyArray1<f32>,
+    ) -> PyResult<()> {
+        let l = logits.as_slice().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let v = values.as_slice().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        if l.len() != v.len() * NUM_ACTIONS {
+            return Err(PyValueError::new_err("logits and values don't match the batch"));
+        }
+        let (l, v) = (l.to_vec(), v.to_vec());
+        py.detach(|| self.inner.submit(&l, &v));
+        Ok(())
+    }
+
+    /// Records of the games finished since the last call, as arrays.
+    fn take_records<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let recs = self.inner.take_records();
+        records_to_dict(py, &recs)
+    }
+
+    /// Counters: games finished, evaluations, decisions, results by reason
+    /// (goal, elimination, immobilization, cap), turns played.
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("games", self.inner.games_finished)?;
+        d.set_item("evals", self.inner.evals)?;
+        d.set_item("decisions", self.inner.decisions)?;
+        d.set_item("results", self.inner.results.to_vec())?;
+        d.set_item("turns", self.inner.game_turns)?;
+        Ok(d)
+    }
+}
+
+/// Input planes for stored states: boards uint64 (n, 4, 12), meta uint8
+/// (n, 8), turn uint32 (n,), mirror bool (n,). Returns float32 (n, planes,
+/// 8, 8).
+#[pyfunction]
+fn encode_states<'py>(
+    py: Python<'py>,
+    boards: PyReadonlyArray3<u64>,
+    meta: PyReadonlyArray2<u8>,
+    turn: PyReadonlyArray1<u32>,
+    mirror: PyReadonlyArray1<bool>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let b = boards.as_array();
+    let m = meta.as_array();
+    let t = turn.as_array();
+    let mi = mirror.as_array();
+    let n = b.shape()[0];
+    if b.shape()[1] != 4 || b.shape()[2] != 12 || m.shape() != [n, META] || t.len() != n || mi.len() != n {
+        return Err(PyValueError::new_err("array shapes don't match"));
+    }
+    let mut out = vec![0f32; n * INPUT_SIZE];
+    for i in 0..n {
+        let words: Vec<u64> = b.slice(numpy::ndarray::s![i, .., ..]).iter().copied().collect();
+        let row: Vec<u8> = m.row(i).to_vec();
+        let s = state_from_row(&words, &row, t[i]);
+        let mir = mi[i] && !s.is_setup();
+        encode(&s, row[2] != 0, mir, &mut out[i * INPUT_SIZE..(i + 1) * INPUT_SIZE]);
+    }
+    Ok(PyArray1::from_vec(py, out).reshape([n, NUM_PLANES, 8, 8])?.into_any())
+}
+
+/// `table[a]` is action `a` mirrored east to west (int64, NUM_ACTIONS).
+#[pyfunction]
+fn mirror_table<'py>(py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
+    let v: Vec<i64> = mirror().iter().map(|&x| x as i64).collect();
+    PyArray1::from_vec(py, v)
+}
+
+/// A readable description of action index `i`.
+#[pyfunction]
+fn describe_action(i: usize) -> PyResult<String> {
+    Action::from_index(i).map(|a| a.describe()).ok_or_else(|| PyValueError::new_err("no such action"))
+}
+
+#[pymodule]
+fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<SelfPlay>()?;
+    m.add_function(wrap_pyfunction!(encode_states, m)?)?;
+    m.add_function(wrap_pyfunction!(mirror_table, m)?)?;
+    m.add_function(wrap_pyfunction!(describe_action, m)?)?;
+    m.add("NUM_ACTIONS", NUM_ACTIONS)?;
+    m.add("NUM_PLANES", NUM_PLANES)?;
+    m.add("MOVE_PLANES", clew_core::action::MOVE_PLANES)?;
+    m.add("POLICY_PLANES", clew_core::action::PLANES)?;
+    Ok(())
+}

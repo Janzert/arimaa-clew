@@ -135,10 +135,17 @@ impl Tree {
 
     /// Makes `state` the root, keeping what's known about it. Prunes the tree
     /// to the nodes the root reaches when it has grown past `max_nodes`.
-    pub fn set_root(&mut self, state: State, max_nodes: usize) {
+    pub fn set_root(&mut self, state: State, reps: &impl Repetitions, max_nodes: usize) {
         self.root = self.node_for(state);
-        // The node may come from a transposition with a different history.
-        self.nodes[self.root as usize].state = state;
+        // The node may come from a transposition with a different history,
+        // and the game's history has grown since it was expanded: drop
+        // edges the repetition rule now forbids.
+        let root = &mut self.nodes[self.root as usize];
+        root.state = state;
+        if root.evaluated && root.terminal.is_none() {
+            let legal: Vec<Action> = state.legal_actions(reps).into_iter().map(|(a, _)| a).collect();
+            root.edges.retain(|e| legal.contains(&e.action));
+        }
         if self.nodes.len() > max_nodes {
             self.prune();
         }
@@ -216,7 +223,14 @@ impl Tree {
             self.path.push((id, e));
             let child = if child == NONE {
                 let state = self.nodes[id as usize].state;
-                let next = state.play(action, reps).expect("an expanded action is legal");
+                let Some(next) = state.play(action, reps) else {
+                    // Legal when the node was expanded, but the game's
+                    // history has grown since (repetition): drop the edge.
+                    self.path.pop();
+                    self.nodes[id as usize].edges.remove(e);
+                    self.backup();
+                    return Playout::Done;
+                };
                 let c = self.node_for(next);
                 self.nodes[id as usize].edges[e].child = c;
                 c
@@ -429,7 +443,7 @@ mod tests {
         let game = Game::from_state(State::at_turn_start(from_position(&pos), Color::Gold), 0);
         let cfg = SearchConfig::default();
         let mut tree = Tree::new();
-        tree.set_root(game.state, cfg.max_nodes);
+        tree.set_root(game.state, &game.reps, cfg.max_nodes);
         let logits = vec![0.0; NUM_ACTIONS];
         let mut rng = Rng::new(3);
         let mut prepared = false;

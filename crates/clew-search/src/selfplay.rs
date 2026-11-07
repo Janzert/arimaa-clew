@@ -8,7 +8,7 @@
 
 use clew_core::board::Board;
 use clew_core::encode::{INPUT_SIZE, encode};
-use clew_core::state::{Repetitions, State, repetition_key};
+use clew_core::state::{Outcome, Reason, Repetitions, State, repetition_key};
 use clew_core::{Action, Game, NUM_ACTIONS};
 
 use crate::mcts::{Playout, SearchConfig, Tree};
@@ -235,6 +235,13 @@ impl SelfPlay {
                     slot.turn_boards.push((state.board, state.side));
                 }
                 let legal = slot.game.legal_actions();
+                if legal.is_empty() {
+                    // Every move left would repeat a position a third time
+                    // (or the turn can't be finished): the mover loses.
+                    slot.game.state.outcome =
+                        Some(Outcome { winner: Some(state.side.opponent()), reason: Reason::Immobilization });
+                    continue;
+                }
                 if legal.len() == 1 {
                     // Forced: no search, no record.
                     let (a, next) = legal[0];
@@ -243,7 +250,7 @@ impl SelfPlay {
                     slot.game.advance(a, next);
                     continue;
                 }
-                slot.tree.set_root(state, self.cfg.search.max_nodes);
+                slot.tree.set_root(state, &slot.game.reps, self.cfg.search.max_nodes);
                 let full = self.rng.uniform() < self.cfg.full_fraction;
                 let budget = if full { self.cfg.full_visits } else { self.cfg.fast_visits };
                 slot.decision = Some(Decision { full, budget, done: 0, prepared: false });
