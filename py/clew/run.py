@@ -3,7 +3,7 @@
     python -m clew.run RUN_DIR [--config CONFIG.json] [--max-hours H]
 
 RUN_DIR keeps ``config.json``, ``shards/`` (self-play records), ``nets/``
-(nets saved at log-spaced training compute), ``state.pt`` (the latest net
+(nets saved at log-spaced training compute, and the last one), ``state.pt`` (the latest net
 and optimizer, to resume), and ``ledger.jsonl``: after each generation, the
 compute so far in nominal network FLOPs (self-play inference plus training,
 three times a forward pass per sample) with the losses and game stats.
@@ -239,13 +239,16 @@ def main(argv=None):
                 f"for three generations: self-play may be collapsing (see docs/DESIGN.md)")
         torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "st": st, "cfg": cfg}, state_path + ".tmp")
         os.replace(state_path + ".tmp", state_path)
-        if steps and total >= st["next_checkpoint"]:
+        stop = bool((args.max_hours and time.time() - t_start > args.max_hours * 3600)
+                    or (args.max_flops and total >= args.max_flops))
+        # A net at each log-spaced point, and always the last one, so a run
+        # stopped between points still ends with its final net in nets/.
+        if steps and (total >= st["next_checkpoint"] or stop):
             path = os.path.join(args.run_dir, "nets", f"net-{st['generation']:06d}-{total:.3e}.pt")
             torch.save({"model": model.state_dict(), "cfg": cfg, "flops": total, "st": dict(st)}, path)
-            st["next_checkpoint"] = max(total, 1.0) * tc["checkpoint_factor"]
-        if args.max_hours and time.time() - t_start > args.max_hours * 3600:
-            break
-        if args.max_flops and total >= args.max_flops:
+            if total >= st["next_checkpoint"]:
+                st["next_checkpoint"] = max(total, 1.0) * tc["checkpoint_factor"]
+        if stop:
             break
 
 
