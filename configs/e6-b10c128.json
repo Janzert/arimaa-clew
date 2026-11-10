@@ -15,6 +15,6 @@
     "shard_samples": 20000,
     "min_samples": 20000,
     "lr": 0.01,
-    "reuse": 4.0
+    "reuse": 8.0
   }
 }

@@ -30,7 +30,7 @@ DEFAULTS = {
     "train": {
         "batch": 256,
         "lr": 0.01,
-        "reuse": 4.0,
+        "reuse": 8.0,
         "q_mix": 0.5,
         "shard_samples": 20000,
         "min_samples": 20000,
