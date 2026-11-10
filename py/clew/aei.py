@@ -3,11 +3,13 @@
     python -m clew.aei --net NET.pt [--visits 400] [--device cuda]
 
 Options over AEI (``setoption name X value Y``): ``visits`` (playouts per
-decision; 0 searches by time alone), ``setup_visits``, ``batch`` (positions
-per network call, with virtual loss; 32 by default), and the standard
-time-control options, which set each turn's time: with visits a cap, with
-visits 0 the budget. With visits 0 and no time control, a turn gets
-``FALLBACK_VISITS`` a decision. Searches stop at their own deadline;
+decision; 0 searches by time alone), ``max_visits`` (the cap on a decision's
+playouts when searching by time, which bounds the tree's memory: about 0.5
+KB a playout, so the default 2M is ~1 GB), ``setup_visits``, ``batch``
+(positions per network call, with virtual loss; 32 by default), and the
+standard time-control options, which set each turn's time: with visits a
+cap, with visits 0 the budget. With visits 0 and no time control, a turn
+gets ``FALLBACK_VISITS`` a decision. Searches stop at their own deadline;
 ``stop`` and pondering are accepted and ignored.
 """
 
@@ -27,8 +29,8 @@ TIME_OPTIONS = {
 }
 
 
-# The visit limit for a search by time, out of reach in any turn.
-UNLIMITED_VISITS = 2**31
+# A decision's playouts when searching by time, at most (memory, not time).
+MAX_VISITS = 2_000_000
 FALLBACK_VISITS = 800
 
 
@@ -47,6 +49,7 @@ class Aei:
         self.engine.set_features(features)
         self.visits = visits
         self.setup_visits = setup_visits
+        self.max_visits = MAX_VISITS
         self.batch = 32
         self.tc = {}
         self.evals = 0
@@ -59,12 +62,15 @@ class Aei:
             return p.float().cpu().numpy(), torch.tanh(v).float().cpu().numpy()
 
     def turn_seconds(self):
-        """Time for this turn from the time control, or 0 for none."""
+        """Time for this turn from the time control, or 0 for none.
+
+        A time control with no time a move (reserve only, such as 0s/40s)
+        still gets its share of the reserve."""
         move = self.tc.get("tcmove", 0.0)
-        if move <= 0:
-            return 0.0
         side = self.engine.side_to_move()
         reserve = self.tc.get("greserve" if side == "g" else "sreserve", self.tc.get("tcreserve", 0.0))
+        if move <= 0 and reserve <= 0:
+            return 0.0
         used = self.tc.get("moveused", 0.0)
         budget = move * 0.85 + reserve * 0.05 - used
         turntime = self.tc.get("tcturntime", 0.0)
@@ -76,7 +82,7 @@ class Aei:
         seconds = self.turn_seconds()
         visits = self.visits
         if visits <= 0:
-            visits = UNLIMITED_VISITS if seconds > 0 else FALLBACK_VISITS
+            visits = self.max_visits if seconds > 0 else FALLBACK_VISITS
         move, q, playouts = self.engine.search_turn(
             self.evaluate, visits, seconds, self.setup_visits, self.batch
         )
@@ -108,6 +114,8 @@ class Aei:
                     value = args[3] if len(args) > 3 else ""
                     if name == "visits":
                         self.visits = int(value)
+                    elif name == "max_visits":
+                        self.max_visits = int(value)
                     elif name == "setup_visits":
                         self.setup_visits = int(value)
                     elif name == "batch":
@@ -136,9 +144,12 @@ def main(argv=None):
     ap.add_argument("--net", required=True)
     ap.add_argument("--visits", type=int, default=400, help="playouts per decision; 0 searches by time")
     ap.add_argument("--setup-visits", type=int, default=64)
+    ap.add_argument("--max-visits", type=int, default=MAX_VISITS, help="cap on a decision's playouts by time")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args(argv)
-    Aei(args.net, args.device, args.visits, args.setup_visits).run()
+    a = Aei(args.net, args.device, args.visits, args.setup_visits)
+    a.max_visits = args.max_visits
+    a.run()
 
 
 if __name__ == "__main__":

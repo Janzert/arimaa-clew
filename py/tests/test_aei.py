@@ -35,3 +35,27 @@ def test_visits_zero_without_a_clock_falls_back_to_a_visit_count(capsys):
         a.engine.make_move(bestmove(capsys)[0])
     a.go()
     assert bestmove(capsys)[1] >= FALLBACK_VISITS
+
+
+def test_reserve_only_time_controls_get_time(capsys):
+    a = Aei("uniform", "cpu", visits=0, setup_visits=8)
+    a.engine.new_game()
+    for _ in range(2):
+        a.go()
+        a.engine.make_move(bestmove(capsys)[0])
+    a.tc.update(tcmove=0.0, tcreserve=40.0, greserve=40.0, sreserve=40.0)
+    assert abs(a.turn_seconds() - (40 * 0.05 - 0.3)) < 1e-9
+
+
+def test_max_visits_caps_a_search_by_time(capsys):
+    a = Aei("uniform", "cpu", visits=0, setup_visits=8)
+    a.max_visits = 50
+    a.engine.new_game()
+    for _ in range(2):
+        a.go()
+        a.engine.make_move(bestmove(capsys)[0])
+    a.tc.update(tcmove=30.0, tcreserve=0.0)
+    t0 = time.time()
+    a.go()
+    assert time.time() - t0 < 5
+    assert bestmove(capsys)[1] <= (50 + 32) * 4  # a batch can overshoot each of 4 decisions
