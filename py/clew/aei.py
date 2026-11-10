@@ -3,10 +3,12 @@
     python -m clew.aei --net NET.pt [--visits 400] [--device cuda]
 
 Options over AEI (``setoption name X value Y``): ``visits`` (playouts per
-decision), ``setup_visits``, ``batch`` (positions per network call, with
-virtual loss; 32 by default), and the standard time-control options, which
-cap each turn's search by time. Searches run to completion; ``stop`` and
-pondering are accepted and ignored.
+decision; 0 searches by time alone), ``setup_visits``, ``batch`` (positions
+per network call, with virtual loss; 32 by default), and the standard
+time-control options, which set each turn's time: with visits a cap, with
+visits 0 the budget. With visits 0 and no time control, a turn gets
+``FALLBACK_VISITS`` a decision. Searches stop at their own deadline;
+``stop`` and pondering are accepted and ignored.
 """
 
 import argparse
@@ -23,6 +25,11 @@ TIME_OPTIONS = {
     "tcmove", "tcreserve", "tcpercent", "tcmax", "tctotal", "tcturns", "tcturntime",
     "greserve", "sreserve", "gused", "sused", "lastmoveused", "moveused",
 }
+
+
+# The visit limit for a search by time, out of reach in any turn.
+UNLIMITED_VISITS = 2**31
+FALLBACK_VISITS = 800
 
 
 def say(line):
@@ -66,8 +73,12 @@ class Aei:
         return max(budget - 0.3, 0.1)
 
     def go(self):
+        seconds = self.turn_seconds()
+        visits = self.visits
+        if visits <= 0:
+            visits = UNLIMITED_VISITS if seconds > 0 else FALLBACK_VISITS
         move, q, playouts = self.engine.search_turn(
-            self.evaluate, self.visits, self.turn_seconds(), self.setup_visits, self.batch
+            self.evaluate, visits, seconds, self.setup_visits, self.batch
         )
         say(f"info score {int(round(q * 1000))}")
         say(f"log playouts {playouts}, value {q:+.3f}")
@@ -123,7 +134,7 @@ class Aei:
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--net", required=True)
-    ap.add_argument("--visits", type=int, default=400)
+    ap.add_argument("--visits", type=int, default=400, help="playouts per decision; 0 searches by time")
     ap.add_argument("--setup-visits", type=int, default=64)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args(argv)

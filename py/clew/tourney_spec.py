@@ -1,7 +1,7 @@
 """A howdah-tourney test spec for a Clew net against another AEI engine.
 
     python -m clew.tourney_spec NET.pt --launcher PATH --opponent PROGRAM \\
-        [--opponent-option depth=4 ...] [--visits 200] [--pairs 50] [--tc 3s/30s/100/0/150t]
+        [--opponent-option depth=4 ...] [--visits 200 | --visits 0 (by time)] [--pairs 50] [--tc 3s/30s/100/0/150t]
 
 Prints the TOML. ``--launcher`` is a script that runs ``python -m clew.aei``
 with the right interpreter (howdah-tourney copies an engine's program, so
@@ -32,7 +32,7 @@ def main(argv=None):
     ap.add_argument("--name")
     args = ap.parse_args(argv)
     net = os.path.abspath(args.net)
-    clew_name = f"Clew {os.path.basename(net)} v{args.visits}"
+    clew_name = f"Clew {os.path.basename(net)} " + (f"v{args.visits}" if args.visits > 0 else "by time")
     opp_name = args.opponent_name or os.path.basename(args.opponent)
     lines = [
         f"name = {quote(args.name or f'{clew_name} vs {opp_name}')}",
