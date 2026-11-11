@@ -75,3 +75,13 @@ def test_setposition_keeps_the_boards_empty_squares(capsys):
 def test_other_commands_keep_the_loop_going():
     a = Aei("uniform", "cpu", visits=16, setup_visits=8)
     assert a.handle("isready\n") and a.handle("\n")
+
+
+def test_aei_is_answered_before_the_net_is_loaded(capsys):
+    a = Aei("uniform", "cpu", visits=0, setup_visits=8, lazy=True)
+    assert a.handle("aei\n")
+    assert capsys.readouterr().out.splitlines()[-1] == "aeiok"
+    assert a.net is None
+    assert a.handle("isready\n")
+    assert capsys.readouterr().out.splitlines()[-1] == "readyok"
+    assert a.net is not None

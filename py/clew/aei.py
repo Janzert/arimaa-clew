@@ -11,17 +11,17 @@ standard time-control options, which set each turn's time: with visits a
 cap, with visits 0 the budget. With visits 0 and no time control, a turn
 gets ``FALLBACK_VISITS`` a decision. Searches stop at their own deadline;
 ``stop`` and pondering are accepted and ignored.
+
+Run as a program it answers ``aei`` at once and only then imports PyTorch and
+loads the net (several seconds on a cold start), on the next command:
+controllers allow only a few seconds for ``aeiok`` but more for ``readyok``.
 """
 
 import argparse
 import sys
 
-import torch
-
 from . import Engine
 from . import devflops
-from .match import load, mode
-from .model import Net, count_flops
 
 TIME_OPTIONS = {
     "tcmove", "tcreserve", "tcpercent", "tcmax", "tctotal", "tcturns", "tcturntime",
@@ -40,22 +40,39 @@ def say(line):
 
 
 class Aei:
-    def __init__(self, net, device, visits, setup_visits):
+    def __init__(self, net, device, visits, setup_visits, lazy=False):
+        """With ``lazy``, the net is loaded at the first command after ``aei``."""
+        self.net_path = net
         self.device = device
-        self.net = load(net, device)
+        self.net = None
         self.engine = Engine()
-        single, features = mode(self.net)
-        self.engine.set_single(single)
-        self.engine.set_features(features)
+        self.flops_per_eval = 0
+        if not lazy:
+            self.load()
         self.visits = visits
         self.setup_visits = setup_visits
         self.max_visits = MAX_VISITS
         self.batch = 32
         self.tc = {}
         self.evals = 0
+
+    def load(self):
+        import torch
+
+        from .match import load, mode
+        from .model import Net, count_flops
+
+        if self.device is None:
+            self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.net = load(self.net_path, self.device)
+        single, features = mode(self.net)
+        self.engine.set_single(single)
+        self.engine.set_features(features)
         self.flops_per_eval = count_flops(self.net, aux=False) if isinstance(self.net, Net) else 0
 
     def evaluate(self, x):
+        import torch  # already loaded; a lookup
+
         self.evals += len(x)
         with torch.inference_mode():
             p, v = self.net(torch.from_numpy(x).to(self.device))
@@ -100,6 +117,8 @@ class Aei:
         parts = line.strip().split()
         if parts:
             cmd, args = parts[0], parts[1:]
+            if cmd not in ("aei", "quit") and self.net is None:
+                self.load()  # a failure here ends the engine, as it would have at startup
             try:
                 if cmd == "aei":
                     say("protocol-version 1")
@@ -151,9 +170,9 @@ def main(argv=None):
     ap.add_argument("--visits", type=int, default=400, help="playouts per decision; 0 searches by time")
     ap.add_argument("--setup-visits", type=int, default=64)
     ap.add_argument("--max-visits", type=int, default=MAX_VISITS, help="cap on a decision's playouts by time")
-    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--device", help="cuda when there is one, else cpu")
     args = ap.parse_args(argv)
-    a = Aei(args.net, args.device, args.visits, args.setup_visits)
+    a = Aei(args.net, args.device, args.visits, args.setup_visits, lazy=True)
     a.max_visits = args.max_visits
     a.run()
 
