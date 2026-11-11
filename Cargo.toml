@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/clew-core", "crates/clew-search", "crates/clew-py"]
+members = ["crates/clew-core", "crates/clew-search", "crates/clew-py", "crates/clew-engine"]
 
 [workspace.package]
 version = "0.1.0"

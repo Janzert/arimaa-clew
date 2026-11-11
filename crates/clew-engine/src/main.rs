@@ -1,0 +1,338 @@
+//! Clew as a standalone AEI engine: the search of `clew-search` with the
+//! network run in Rust from an ONNX export (`python -m clew.export`).
+//!
+//!     clew [--net NET.onnx] [--backend NAME] [--threads N] [--visits N]
+//!          [--setup-visits N] [--max-visits N]
+//!     clew bench [--net NET.onnx] [--backend NAME] [--threads N] [--batches 1,8,32]
+//!     clew eval [--net NET.onnx] [--backend NAME] N
+//!
+//! Without `--net` it loads `clew.onnx` next to the executable. The AEI
+//! options and time handling are those of Python's `clew.aei`: `visits`
+//! (playouts a decision; 0 searches by time alone), `max_visits`,
+//! `setup_visits`, `batch`, and the standard time controls.
+//!
+//! `bench` times the network alone on random inputs at each batch size.
+//! `eval` reads N positions of float32 input planes (little endian) from
+//! stdin and writes their logits and then their values to stdout, for
+//! comparing backends with PyTorch.
+
+mod net;
+
+use std::collections::HashMap;
+use std::io::{BufRead, Read, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use clew_core::NUM_ACTIONS;
+use clew_search::player::Player;
+
+use net::Net;
+
+/// A decision's playouts when searching by time, at most (memory, not time).
+const MAX_VISITS: u32 = 2_000_000;
+const FALLBACK_VISITS: u32 = 800;
+
+const TIME_OPTIONS: &[&str] = &[
+    "tcmove",
+    "tcreserve",
+    "tcpercent",
+    "tcmax",
+    "tctotal",
+    "tcturns",
+    "tcturntime",
+    "greserve",
+    "sreserve",
+    "gused",
+    "sused",
+    "lastmoveused",
+    "moveused",
+];
+
+struct Args {
+    command: String,
+    net: Option<PathBuf>,
+    backend: String,
+    threads: usize,
+    visits: u32,
+    setup_visits: u32,
+    max_visits: u32,
+    batches: Vec<usize>,
+    count: usize,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut a = Args {
+        command: "aei".into(),
+        net: None,
+        backend: net::BACKENDS.first().copied().unwrap_or("").into(),
+        threads: 0,
+        visits: 400,
+        setup_visits: 64,
+        max_visits: MAX_VISITS,
+        batches: vec![1, 8, 32, 128],
+        count: 0,
+    };
+    let mut it = std::env::args().skip(1);
+    let mut first = true;
+    while let Some(arg) = it.next() {
+        let mut value = |name: &str| it.next().ok_or(format!("{name} needs a value"));
+        let num = |s: String, name: &str| s.parse::<u64>().map_err(|_| format!("{name}: not a number: {s}"));
+        match arg.as_str() {
+            "bench" | "eval" | "aei" if first => a.command = arg,
+            "--net" => a.net = Some(value("--net")?.into()),
+            "--backend" => a.backend = value("--backend")?,
+            "--threads" => a.threads = num(value("--threads")?, "--threads")? as usize,
+            "--visits" => a.visits = num(value("--visits")?, "--visits")? as u32,
+            "--setup-visits" => a.setup_visits = num(value("--setup-visits")?, "--setup-visits")? as u32,
+            "--max-visits" => a.max_visits = num(value("--max-visits")?, "--max-visits")? as u32,
+            "--batches" => {
+                a.batches = value("--batches")?
+                    .split(',')
+                    .map(|s| s.parse().map_err(|_| format!("--batches: not a number: {s}")))
+                    .collect::<Result<_, _>>()?
+            }
+            "-h" | "--help" => {
+                println!(
+                    "usage: clew [aei|bench|eval N] [--net NET.onnx] [--backend {}] [--threads N]\n\
+                     \x20      [--visits N] [--setup-visits N] [--max-visits N] [--batches 1,8,32]",
+                    net::BACKENDS.join("|")
+                );
+                std::process::exit(0);
+            }
+            s if a.command == "eval" && a.count == 0 && !s.starts_with('-') => {
+                a.count = num(arg, "eval")? as usize
+            }
+            _ => return Err(format!("unknown argument {arg}")),
+        }
+        first = false;
+    }
+    Ok(a)
+}
+
+fn net_path(a: &Args) -> Result<PathBuf, String> {
+    if let Some(p) = &a.net {
+        return Ok(p.clone());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    Ok(exe.with_file_name("clew.onnx"))
+}
+
+fn load(a: &Args) -> Result<(Box<dyn Net>, PathBuf), String> {
+    let path = net_path(a)?;
+    let net = net::load(&path, &a.backend, a.threads).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((net, path))
+}
+
+fn say(line: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+struct Aei {
+    net: Box<dyn Net>,
+    net_name: String,
+    player: Player,
+    visits: u32,
+    setup_visits: u32,
+    max_visits: u32,
+    batch: u32,
+    tc: HashMap<String, f64>,
+}
+
+impl Aei {
+    /// Time for this turn from the time control, or 0 for none. A time
+    /// control with no time a move (reserve only, such as 0s/40s) still
+    /// gets its share of the reserve.
+    fn turn_seconds(&self) -> f64 {
+        let get = |k: &str| self.tc.get(k).copied();
+        let mv = get("tcmove").unwrap_or(0.0);
+        let side = self.player.side_to_move();
+        let reserve =
+            get(if side == "g" { "greserve" } else { "sreserve" }).or(get("tcreserve")).unwrap_or(0.0);
+        if mv <= 0.0 && reserve <= 0.0 {
+            return 0.0;
+        }
+        let used = get("moveused").unwrap_or(0.0);
+        let mut budget = mv * 0.85 + reserve * 0.05 - used;
+        let turntime = get("tcturntime").unwrap_or(0.0);
+        if turntime > 0.0 {
+            budget = budget.min(turntime * 0.85);
+        }
+        (budget - 0.3).max(0.1)
+    }
+
+    fn go(&mut self) -> Result<(), String> {
+        let seconds = self.turn_seconds();
+        let mut visits = self.visits;
+        if visits == 0 {
+            visits = if seconds > 0.0 { self.max_visits } else { FALLBACK_VISITS };
+        }
+        let t0 = Instant::now();
+        let r = self.player.search_turn(&mut *self.net, visits, seconds, self.setup_visits, self.batch)?;
+        let secs = t0.elapsed().as_secs_f64();
+        say(&format!("info score {}", (r.value * 1000.0).round() as i64));
+        say(&format!(
+            "log playouts {}, value {:+.3}, {:.0} evals/s",
+            r.playouts,
+            r.value,
+            r.evals as f64 / secs.max(1e-9)
+        ));
+        say(&format!("bestmove {}", r.notation));
+        Ok(())
+    }
+
+    fn command(&mut self, cmd: &str, args: &[&str]) -> Result<bool, String> {
+        match cmd {
+            "aei" => {
+                say("protocol-version 1");
+                say("id name Clew");
+                say("id author Brian Haskin Jr.");
+                say(&format!("id version {}", env!("CARGO_PKG_VERSION")));
+                say(&format!("log net {} on {}", self.net_name, self.net.backend()));
+                say("aeiok");
+            }
+            "isready" => say("readyok"),
+            "newgame" => self.player.new_game(),
+            "setposition" => {
+                let side = args.first().ok_or("setposition needs a side")?;
+                self.player.set_position(side, &args[1..].join(" "))?;
+            }
+            "setoption" => {
+                let name = args.get(1).copied().unwrap_or("");
+                let value = args.get(3).copied().unwrap_or("");
+                let int = || value.parse::<u32>().map_err(|_| format!("{name}: not a number: {value}"));
+                match name {
+                    "visits" => self.visits = int()?,
+                    "max_visits" => self.max_visits = int()?,
+                    "setup_visits" => self.setup_visits = int()?,
+                    "batch" => self.batch = int()?,
+                    n if TIME_OPTIONS.contains(&n) => {
+                        let v = if value.is_empty() {
+                            0.0
+                        } else {
+                            value.parse().map_err(|_| format!("{n}: {value}"))?
+                        };
+                        self.tc.insert(n.to_string(), v);
+                    }
+                    _ => {}
+                }
+            }
+            "makemove" => self.player.make_move(&args.join(" "))?,
+            "go" => {
+                if args.first() != Some(&"ponder") {
+                    self.go()?;
+                }
+            }
+            "stop" => {}
+            "quit" => return Ok(false),
+            _ => say(&format!("log Warning: unknown command {cmd}")),
+        }
+        Ok(true)
+    }
+}
+
+fn run_aei(a: &Args) -> Result<(), String> {
+    let (net, path) = load(a)?;
+    let (single, features) = net::input_mode(net.in_planes())?;
+    let mut player = Player::new(1);
+    player.set_single(single);
+    player.set_features(features);
+    let net_name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut aei = Aei {
+        net,
+        net_name,
+        player,
+        visits: a.visits,
+        setup_visits: a.setup_visits,
+        max_visits: a.max_visits,
+        batch: 32,
+        tc: HashMap::new(),
+    };
+    for line in std::io::stdin().lock().lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let Some((&cmd, args)) = parts.split_first() else { continue };
+        // Report and keep going; the controller decides.
+        match aei.command(cmd, args) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => say(&format!("log Error: {cmd}: {e}")),
+        }
+    }
+    Ok(())
+}
+
+fn run_bench(a: &Args) -> Result<(), String> {
+    let (mut net, path) = load(a)?;
+    let planes = net.in_planes();
+    println!("{} on {} ({} planes)", path.display(), net.backend(), planes);
+    // Sparse 0/1 planes, like real inputs.
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut logits = Vec::new();
+    let mut values = Vec::new();
+    for &b in &a.batches {
+        let input: Vec<f32> = (0..b * planes * 64)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                if seed.is_multiple_of(10) { 1.0 } else { 0.0 }
+            })
+            .collect();
+        net.evaluate(&input, b, planes, &mut logits, &mut values)?; // warm up
+        let t0 = Instant::now();
+        let mut n = 0usize;
+        let mut calls = 0usize;
+        while t0.elapsed().as_secs_f64() < 2.0 || calls < 3 {
+            net.evaluate(&input, b, planes, &mut logits, &mut values)?;
+            n += b;
+            calls += 1;
+        }
+        let secs = t0.elapsed().as_secs_f64();
+        println!(
+            "batch {b:5}: {:9.0} positions/s, {:8.3} ms a call",
+            n as f64 / secs,
+            secs * 1000.0 / calls as f64
+        );
+    }
+    Ok(())
+}
+
+fn run_eval(a: &Args) -> Result<(), String> {
+    let (mut net, _) = load(a)?;
+    let planes = net.in_planes();
+    let n = a.count;
+    let mut bytes = Vec::new();
+    std::io::stdin().read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() != n * planes * 64 * 4 {
+        return Err(format!("expected {} bytes of input, got {}", n * planes * 64 * 4, bytes.len()));
+    }
+    let input: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+    let (mut logits, mut values) = (Vec::new(), Vec::new());
+    net.evaluate(&input, n, planes, &mut logits, &mut values)?;
+    if logits.len() != n * NUM_ACTIONS || values.len() != n {
+        return Err("the network's outputs don't match the batch".into());
+    }
+    let mut out = std::io::stdout().lock();
+    for x in logits.iter().chain(&values) {
+        out.write_all(&x.to_le_bytes()).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let result = parse_args().and_then(|a| match a.command.as_str() {
+        "bench" => run_bench(&a),
+        "eval" => run_eval(&a),
+        _ => run_aei(&a),
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("clew: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

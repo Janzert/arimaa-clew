@@ -44,6 +44,10 @@ transcript of the Claude Code session that planned Clew and started it.
   alternates self-play and training and logs nominal network FLOPs,
   matches between nets, and an [AEI](https://github.com/Janzert/AEI)
   engine.
+- **`crates/clew-engine`**: Clew as a standalone AEI engine, `clew`, with
+  no Python: the same search, with the net exported to ONNX and run by
+  ONNX Runtime (or, built with `--features tract`, by tract, in pure
+  Rust). Without `--net` it loads `clew.onnx` next to the executable.
 
 ## Network input (strict zero)
 
@@ -65,6 +69,14 @@ Then:
     python -m clew.match NET_A NET_B --games 200        # nets against each other
     python -m clew.ladder RUN_DIR                       # a run's Elo against compute
     python -m clew.aei --net NET.pt                     # an AEI engine
+
+The standalone engine:
+
+    python -m clew.export NET.pt NET.onnx --check 64    # the net as ONNX
+    cargo build --release -p clew-engine
+    target/release/clew --net NET.onnx [--threads N]    # an AEI engine
+    target/release/clew bench --net NET.onnx            # the net's speed alone
+    python -m clew.check_engine NET.pt NET.onnx         # the same as Python's?
 
 ## License
 
