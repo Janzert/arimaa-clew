@@ -92,9 +92,13 @@ class Aei:
 
     def run(self):
         for line in sys.stdin:
-            parts = line.strip().split()
-            if not parts:
-                continue
+            if not self.handle(line):
+                return
+
+    def handle(self, line):
+        """Carries out one AEI command; returns False after ``quit``."""
+        parts = line.strip().split()
+        if parts:
             cmd, args = parts[0], parts[1:]
             try:
                 if cmd == "aei":
@@ -108,7 +112,9 @@ class Aei:
                 elif cmd == "newgame":
                     self.engine.new_game()
                 elif cmd == "setposition":
-                    self.engine.set_position(args[0], " ".join(args[1:]))
+                    # The board's empty squares are spaces: keep them as sent.
+                    _, side, board = line.strip().split(None, 2)
+                    self.engine.set_position(side, board)
                 elif cmd == "setoption":
                     name = args[1] if len(args) > 1 else ""
                     value = args[3] if len(args) > 3 else ""
@@ -125,18 +131,18 @@ class Aei:
                 elif cmd == "makemove":
                     self.engine.make_move(" ".join(args))
                 elif cmd == "go":
-                    if args and args[0] == "ponder":
-                        continue
-                    self.go()
+                    if not (args and args[0] == "ponder"):
+                        self.go()
                 elif cmd == "stop":
                     pass
                 elif cmd == "quit":
                     devflops.log("aei", self.evals * self.flops_per_eval)
-                    return
+                    return False
                 else:
                     say(f"log Warning: unknown command {cmd}")
             except Exception as e:  # report and keep going; the controller decides
                 say(f"log Error: {cmd}: {e}")
+        return True
 
 
 def main(argv=None):

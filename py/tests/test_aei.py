@@ -59,3 +59,19 @@ def test_max_visits_caps_a_search_by_time(capsys):
     a.go()
     assert time.time() - t0 < 5
     assert bestmove(capsys)[1] <= (50 + 32) * 4  # a batch can overshoot each of 4 decisions
+
+
+def test_setposition_keeps_the_boards_empty_squares(capsys):
+    a = Aei("uniform", "cpu", visits=16, setup_visits=8)
+    board = "rrrrrrrrdhcm chd                     e   E    H MRDRRC H RDCRRRR"
+    a.handle(f"setposition g [{board}]\n")
+    assert "Error" not in capsys.readouterr().out
+    assert a.engine.side_to_move() == "g"
+    a.handle("go\n")
+    move, playouts = bestmove(capsys)
+    assert playouts >= 16 and len(move.split()) >= 1
+
+
+def test_other_commands_keep_the_loop_going():
+    a = Aei("uniform", "cpu", visits=16, setup_visits=8)
+    assert a.handle("isready\n") and a.handle("\n")
