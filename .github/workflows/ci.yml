@@ -33,4 +33,4 @@ jobs:
       - run: cd py && maturin build --release -o dist && pip install dist/*.whl
       # The standalone engine, for test_engine.py.
       - run: cargo build --release -p clew-engine
-      - run: python -m pytest -q py/tests
+      - run: CLEW_ENGINE=$PWD/target/release/clew python -m pytest -q -rs py/tests
