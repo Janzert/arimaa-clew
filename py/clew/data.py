@@ -56,41 +56,89 @@ def window_size(total, c=250_000, alpha=0.75, beta=0.4):
     return int(c * (1 + beta * ((total / c) ** alpha - 1) / alpha))
 
 
-def _concat(parts):
-    out = {}
-    for k in FIELDS:
-        arrs = [p[k] for p in parts]
-        if k in ("policy_idx", "policy_p"):
-            width = max(a.shape[1] for a in arrs)
-            fill = -1 if k == "policy_idx" else 0
-            arrs = [np.pad(a, ((0, 0), (0, width - a.shape[1])), constant_values=fill) for a in arrs]
-        out[k] = np.concatenate(arrs)
+def _concat_field(k, arrs):
+    if k not in ("policy_idx", "policy_p"):
+        return np.concatenate(arrs)
+    width = max(a.shape[1] for a in arrs)
+    fill = -1 if k == "policy_idx" else 0
+    out = np.full((sum(len(a) for a in arrs), width), fill, dtype=arrs[0].dtype)
+    at = 0
+    for a in arrs:
+        out[at:at + len(a), :a.shape[1]] = a
+        at += len(a)
     return out
 
 
+def _trim_heap():
+    """Hand freed heap back to the OS (glibc only). Shard arrays are small
+    enough to come from the heap, and without this the shards read on the
+    first load stay resident after they're joined."""
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
+def _concat(parts):
+    return {k: _concat_field(k, [p[k] for p in parts]) for k in FIELDS}
+
+
 class Window:
-    """The newest shards in a directory, up to the window size."""
+    """The newest shards in a directory, up to the window size.
+
+    Only the joined arrays are kept: a shard already in the window is a
+    slice of them, and each field is rebuilt and the old one dropped before
+    the next, so memory is about one copy of the window plus one field.
+    """
 
     def __init__(self, shard_dir):
         self.dir = shard_dir
-        self.cache = {}
+        self.data = None
+        self.spans = {}  # shard path -> (start, stop) rows in self.data
 
     def load(self, total_samples, surprise=True):
         files = sorted(glob.glob(os.path.join(self.dir, "*.npz")))
         want = window_size(total_samples)
-        chosen, n = [], 0
+        chosen, fresh, n = [], {}, 0
         for f in reversed(files):
-            if f not in self.cache:
+            if f in self.spans:
+                start, stop = self.spans[f]
+                rows = stop - start
+            else:
                 with np.load(f) as z:
-                    self.cache[f] = {k: z[k] for k in FIELDS}
+                    fresh[f] = {k: z[k] for k in FIELDS}
+                rows = len(fresh[f]["z"])
             chosen.append(f)
-            n += len(self.cache[f]["z"])
+            n += rows
             if n >= want:
                 break
-        for f in list(self.cache):
-            if f not in chosen:
-                del self.cache[f]
-        self.data = _concat([self.cache[f] for f in reversed(chosen)]) if chosen else None
+        chosen.reverse()
+        old, old_spans = self.data, self.spans
+
+        def part(f, k):
+            if f in fresh:
+                return fresh[f][k]
+            start, stop = old_spans[f]
+            return old[k][start:stop]
+
+        if chosen:
+            data = {}
+            for k in FIELDS:
+                data[k] = _concat_field(k, [part(f, k) for f in chosen])
+                if old is not None:
+                    old[k] = None
+            spans, at = {}, 0
+            for f in chosen:
+                rows = len(fresh[f]["z"]) if f in fresh else old_spans[f][1] - old_spans[f][0]
+                spans[f] = (at, at + rows)
+                at += rows
+            self.data, self.spans = data, spans
+        else:
+            self.data, self.spans = None, {}
+        del fresh, old, part
+        _trim_heap()
         self.size = n
         if self.data is not None:
             # Surprise weighting (KataGo), or uniform sampling.

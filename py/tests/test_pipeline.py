@@ -131,3 +131,57 @@ def test_nested_bottleneck_net():
     default = count_flops(Net(NetConfig()), aux=False)
     nbt = count_flops(net, aux=False)
     assert 0.5 < nbt / default < 2.0, (nbt, default)
+
+
+def _fake_shard(rng, n, width):
+    r = {
+        "boards": rng.integers(0, 2**63, (n, 4, 12), dtype=np.uint64),
+        "meta": rng.integers(0, 255, (n, 8), dtype=np.uint8),
+        "turn": rng.integers(0, 300, n).astype(np.uint32),
+        "policy_idx": rng.integers(-1, clew.NUM_ACTIONS, (n, width)).astype(np.int16),
+        "policy_p": rng.random((n, width), dtype=np.float32),
+        "root_q": rng.random(n, dtype=np.float32),
+        "z": rng.random(n, dtype=np.float32),
+        "stv": rng.random((n, 3), dtype=np.float32),
+        "turns_left": rng.random(n, dtype=np.float32),
+        "future": rng.integers(0, 2**63, (n, 12), dtype=np.uint64),
+        "final": rng.integers(0, 2**63, (n, 12), dtype=np.uint64),
+        "losses": rng.integers(0, 2, (n, 12), dtype=np.uint8),
+        "opp_action": rng.integers(-1, clew.NUM_ACTIONS, n).astype(np.int32),
+        "weight": rng.random(n, dtype=np.float32) + 0.1,
+    }
+    return r
+
+
+def test_window_keeps_the_newest_shards_across_loads(tmp_path, monkeypatch):
+    from clew import data
+    from clew.data import _concat
+
+    rng = np.random.default_rng(5)
+    w = Window(str(tmp_path))
+    shards, total = [], 0
+    # The window's size moves up and down so shards drop off the front,
+    # and older ones come back in.
+    for g, want in enumerate([40, 70, 90, 60, 200, 120, 30, 500]):
+        r = _fake_shard(rng, int(rng.integers(10, 40)), int(rng.integers(3, 9)))
+        save_shard(str(tmp_path / f"{g:06d}.npz"), r)
+        shards.append(r)
+        total += len(r["z"])
+        monkeypatch.setattr(data, "window_size", lambda t, want=want: min(t, want))
+        size = w.load(total)
+        newest, n = [], 0
+        for s in reversed(shards):
+            newest.insert(0, s)
+            n += len(s["z"])
+            if n >= min(total, want):
+                break
+        expect = _concat(newest)
+        assert size == n
+        for k in FIELDS:
+            got = w.data[k]
+            if k in ("policy_idx", "policy_p"):
+                width = expect[k].shape[1]
+                assert (got[:, width:] == (-1 if k == "policy_idx" else 0)).all()
+                got = got[:, :width]
+            assert np.array_equal(got, expect[k]), (g, k)
+        assert np.allclose(w.probs, expect["weight"] / expect["weight"].sum())
