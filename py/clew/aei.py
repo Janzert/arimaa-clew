@@ -6,7 +6,10 @@ Options over AEI (``setoption name X value Y``): ``visits`` (playouts per
 decision; 0 searches by time alone), ``max_visits`` (the cap on a decision's
 playouts when searching by time, which bounds the tree's memory: about 0.5
 KB a playout, so the default 2M is ~1 GB), ``setup_visits``, ``batch``
-(positions per network call, with virtual loss; 32 by default), and the
+(positions per network call, with virtual loss; 32 by default),
+``turns_slope`` (the turns-left utility: what the search adds to a won
+position's value for each turn sooner the game should end, so a won game is
+finished and not sat on; 0.01 by default, 0 for off), and the
 standard time-control options, which set each turn's time: with visits a
 cap, with visits 0 the budget. With visits 0 and no time control, a turn
 gets ``FALLBACK_VISITS`` a decision. Searches stop at their own deadline;
@@ -60,7 +63,9 @@ class Aei:
         import torch
 
         from .match import load, mode
-        from .model import Net, count_flops
+        from .model import Net, count_flops, play_outputs
+
+        self.play_outputs = play_outputs
 
         if self.device is None:
             self.device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -75,8 +80,8 @@ class Aei:
 
         self.evals += len(x)
         with torch.inference_mode():
-            p, v = self.net(torch.from_numpy(x).to(self.device))
-            return p.float().cpu().numpy(), torch.tanh(v).float().cpu().numpy()
+            out = self.play_outputs(self.net, torch.from_numpy(x).to(self.device))
+            return tuple(o.float().cpu().numpy() for o in out)
 
     def turn_seconds(self):
         """Time for this turn from the time control, or 0 for none.
@@ -145,6 +150,8 @@ class Aei:
                         self.setup_visits = int(value)
                     elif name == "batch":
                         self.batch = int(value)
+                    elif name == "turns_slope":
+                        self.engine.set_turns_slope(float(value))
                     elif name in TIME_OPTIONS:
                         self.tc[name] = float(value or 0)
                 elif cmd == "makemove":

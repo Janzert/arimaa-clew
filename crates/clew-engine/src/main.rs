@@ -9,7 +9,8 @@
 //! Without `--net` it loads `clew.onnx` next to the executable. The AEI
 //! options and time handling are those of Python's `clew.aei`: `visits`
 //! (playouts a decision; 0 searches by time alone), `max_visits`,
-//! `setup_visits`, `batch`, and the standard time controls.
+//! `setup_visits`, `batch`, `turns_slope` (the turns-left utility's size,
+//! 0 for off), and the standard time controls.
 //!
 //! `bench` times the network alone on random inputs at each batch size.
 //! `eval` reads N positions of float32 input planes (little endian) from
@@ -208,6 +209,10 @@ impl Aei {
                     "max_visits" => self.max_visits = int()?,
                     "setup_visits" => self.setup_visits = int()?,
                     "batch" => self.batch = int()?,
+                    "turns_slope" => {
+                        self.player.cfg.turns_slope =
+                            value.parse().map_err(|_| format!("{name}: not a number: {value}"))?;
+                    }
                     n if TIME_OPTIONS.contains(&n) => {
                         let v = if value.is_empty() {
                             0.0
@@ -272,6 +277,7 @@ fn run_bench(a: &Args) -> Result<(), String> {
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut logits = Vec::new();
     let mut values = Vec::new();
+    let mut turns = Vec::new();
     for &b in &a.batches {
         let input: Vec<f32> = (0..b * planes * 64)
             .map(|_| {
@@ -281,12 +287,12 @@ fn run_bench(a: &Args) -> Result<(), String> {
                 if seed.is_multiple_of(10) { 1.0 } else { 0.0 }
             })
             .collect();
-        net.evaluate(&input, b, planes, &mut logits, &mut values)?; // warm up
+        net.evaluate(&input, b, planes, &mut logits, &mut values, &mut turns)?; // warm up
         let t0 = Instant::now();
         let mut n = 0usize;
         let mut calls = 0usize;
         while t0.elapsed().as_secs_f64() < 2.0 || calls < 3 {
-            net.evaluate(&input, b, planes, &mut logits, &mut values)?;
+            net.evaluate(&input, b, planes, &mut logits, &mut values, &mut turns)?;
             n += b;
             calls += 1;
         }
@@ -310,8 +316,8 @@ fn run_eval(a: &Args) -> Result<(), String> {
         return Err(format!("expected {} bytes of input, got {}", n * planes * 64 * 4, bytes.len()));
     }
     let input: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
-    let (mut logits, mut values) = (Vec::new(), Vec::new());
-    net.evaluate(&input, n, planes, &mut logits, &mut values)?;
+    let (mut logits, mut values, mut turns) = (Vec::new(), Vec::new(), Vec::new());
+    net.evaluate(&input, n, planes, &mut logits, &mut values, &mut turns)?;
     if logits.len() != n * NUM_ACTIONS || values.len() != n {
         return Err("the network's outputs don't match the batch".into());
     }

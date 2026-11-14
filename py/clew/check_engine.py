@@ -39,11 +39,11 @@ class Recorder:
         aei.evaluate = self
 
     def __call__(self, x):
-        p, v = self.inner(x)
+        out = self.inner(x)
         self.inputs.append(x.copy())
-        self.logits.append(p.copy())
-        self.values.append(v.copy())
-        return p, v
+        self.logits.append(out[0].copy())
+        self.values.append(out[1].copy())
+        return out
 
 
 def python_game(net, turns, visits):

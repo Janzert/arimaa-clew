@@ -168,6 +168,26 @@ class Net(nn.Module):
         return out
 
 
+# The turns-left head's output is in units of this many turns.
+TURNS_LEFT_SCALE = 20.0
+
+
+def play_outputs(net, x):
+    """What the engine's search takes from a net: (logits, value in [-1, 1],
+    turns left in the game). A net without the turns-left head (``uniform``)
+    gives the first two only."""
+    if not isinstance(net, Net):
+        p, v = net(x)
+        return p, torch.tanh(v)
+    t = net.trunk(x)
+    ph = F.relu(net.p_conv(t))
+    policy = net._policy(ph, net.pool(ph), net.p_out, net.p_pass)
+    vhid = F.relu(net.v_fc(net.pool(F.relu(net.v_conv(t)))))
+    value = torch.tanh(net.v_out(vhid).squeeze(1))
+    turns = F.relu(net.aux_fc(vhid)[:, 3]) * TURNS_LEFT_SCALE
+    return policy, value, turns
+
+
 def count_flops(model: Net, aux: bool) -> int:
     """Nominal FLOPs of one forward pass for one position: two per
     multiply-add of each convolution (counted directly, whatever algorithm

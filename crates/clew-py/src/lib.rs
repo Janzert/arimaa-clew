@@ -203,6 +203,7 @@ impl SelfPlay {
             c_visit,
             c_scale,
             prove_wins,
+            ..SearchConfig::default()
         };
         let cfg = SelfPlayConfig {
             games,

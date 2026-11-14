@@ -44,6 +44,15 @@ pub struct SearchConfig {
     pub prove_wins: bool,
     pub c_visit: f32,
     pub c_scale: f32,
+    /// The turns-left utility (as Lc0's moves-left head is used): among
+    /// edges whose value is at least `turns_threshold` from even, PUCT
+    /// adds `turns_slope` a turn the edge is expected to end the game
+    /// sooner than its node, up to `turns_cap`, for a winning edge, and
+    /// takes it away for a losing one. It applies only once the network
+    /// has given turns left ([`Tree::expand_gathered`]). 0 turns it off.
+    pub turns_slope: f32,
+    pub turns_cap: f32,
+    pub turns_threshold: f32,
 }
 
 impl Default for SearchConfig {
@@ -62,6 +71,9 @@ impl Default for SearchConfig {
             prove_wins: true,
             c_visit: 50.0,
             c_scale: 0.1,
+            turns_slope: 0.0,
+            turns_cap: 0.03,
+            turns_threshold: 0.95,
         }
     }
 }
@@ -87,6 +99,14 @@ pub struct Node {
     /// The network's value for the side to move.
     pub u: f32,
     pub q: f32,
+    /// Turns left in the game: the mean, over the network's estimate
+    /// here and the playouts that came through, of the turns left where
+    /// each playout ended plus the turns it took to get there. (Not
+    /// recomputed from the children as Q is: positions can repeat within
+    /// the graph, and a sum around such a loop has no bound.)
+    pub turns: f32,
+    /// The samples in `turns`.
+    pub turns_n: u32,
     pub evaluated: bool,
     pub terminal: Option<f32>,
     /// Waiting for an evaluation in a gathered batch.
@@ -102,6 +122,8 @@ impl Node {
             n: 0,
             u: 0.0,
             q: terminal.unwrap_or(0.0),
+            turns: 0.0,
+            turns_n: 0,
             evaluated: terminal.is_some(),
             terminal,
             pending: false,
@@ -134,6 +156,8 @@ pub struct Tree {
     pub no_proofs: bool,
     /// Leaves gathered for one batched evaluation, with their paths.
     batch: Vec<(u32, Vec<(u32, usize)>)>,
+    /// The network gives turns left, so the turns-left utility can apply.
+    pub turns_known: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -280,15 +304,24 @@ impl Tree {
     }
 
     /// Evaluations for the gathered leaves, in order: `logits` is
-    /// leaves × `NUM_ACTIONS`.
-    pub fn expand_gathered(&mut self, reps: &impl Repetitions, logits: &[f32], values: &[f32]) {
+    /// leaves × `NUM_ACTIONS`, and `turns` is the turns left in the game
+    /// for each leaf, or empty from a network that doesn't give them.
+    pub fn expand_gathered(
+        &mut self,
+        reps: &impl Repetitions,
+        logits: &[f32],
+        values: &[f32],
+        turns: &[f32],
+    ) {
+        self.turns_known = !turns.is_empty();
         let batch = std::mem::take(&mut self.batch);
         let width = clew_core::NUM_ACTIONS;
         for (k, (id, path)) in batch.into_iter().enumerate() {
             self.nodes[id as usize].pending = false;
             self.pending = id;
             self.path = path;
-            self.expand(reps, &logits[k * width..(k + 1) * width], values[k]);
+            let left = turns.get(k).copied().unwrap_or(0.0).max(0.0);
+            self.expand_with_turns(reps, &logits[k * width..(k + 1) * width], values[k], left);
         }
     }
 
@@ -380,6 +413,7 @@ impl Tree {
         let visited_policy: f32 = node.edges.iter().filter(|e| e.n > 0).map(|e| e.prior).sum();
         let reduction = if is_root { cfg.root_fpu_reduction } else { cfg.fpu_reduction };
         let fpu = node.q - reduction * visited_policy.sqrt();
+        let sooner = cfg.turns_slope > 0.0 && self.turns_known;
         let mut best = 0;
         let mut best_score = f32::NEG_INFINITY;
         for (i, e) in node.edges.iter().enumerate() {
@@ -389,7 +423,13 @@ impl Tree {
                 // Waiting for its evaluation: a virtual loss.
                 -1.0
             } else {
-                self.child_q(e)
+                let q = self.child_q(e);
+                if sooner && q.abs() >= cfg.turns_threshold {
+                    let gain = cfg.turns_slope * (node.turns - self.edge_turns(e));
+                    q + gain.clamp(-cfg.turns_cap, cfg.turns_cap) * q.signum()
+                } else {
+                    q
+                }
             };
             let score = puct(q, e.prior, e.n, sqrt_total, cfg.c_puct);
             if score > best_score {
@@ -544,12 +584,29 @@ impl Tree {
         if e.flips { -q } else { q }
     }
 
-    /// Recomputes N and Q along the current path, leaf first. A node with a
-    /// child proven won for it becomes proven won too.
+    /// Turns left in the game after taking an edge to an evaluated child.
+    fn edge_turns(&self, e: &Edge) -> f32 {
+        self.nodes[e.child as usize].turns + if e.flips { 1.0 } else { 0.0 }
+    }
+
+    /// Recomputes N and Q along the current path, leaf first, and gives
+    /// each node on it the playout's turns left. A node with a child proven
+    /// won for it becomes proven won too.
     fn backup(&mut self) {
+        // Turns left where the playout ended: a new leaf's estimate, 0 at
+        // a terminal, or what a child that needed no more visits has.
+        let mut left = self.path.last().map_or(0.0, |&(id, e)| {
+            let child = self.nodes[id as usize].edges.get(e).map_or(NONE, |e| e.child);
+            if child == NONE { self.nodes[id as usize].turns } else { self.nodes[child as usize].turns }
+        });
         for i in (0..self.path.len()).rev() {
-            let (id, _) = self.path[i];
+            let (id, e) = self.path[i];
             let node = &self.nodes[id as usize];
+            // (A node proven won since this path was gathered has lost
+            // the edge; its own turns left stand.)
+            if node.edges.get(e).is_some_and(|e| e.flips) {
+                left += 1.0;
+            }
             if node.terminal.is_none() && !self.no_proofs {
                 let won = node.edges.iter().position(|e| {
                     e.child != NONE && {
@@ -558,7 +615,9 @@ impl Tree {
                     }
                 });
                 if let Some(w) = won {
-                    prove_win(&mut self.nodes[id as usize], w);
+                    let turns = self.edge_turns(&node.edges[w]);
+                    prove_win(&mut self.nodes[id as usize], w, turns);
+                    left = turns;
                     continue;
                 }
             }
@@ -577,6 +636,12 @@ impl Tree {
             let node = &mut self.nodes[id as usize];
             node.n = n;
             node.q = sum / n as f32;
+            if node.terminal.is_some() {
+                left = node.turns;
+            } else {
+                node.turns_n += 1;
+                node.turns += (left - node.turns) / node.turns_n as f32;
+            }
         }
         self.path.clear();
     }
@@ -584,6 +649,11 @@ impl Tree {
     /// Gives the pending node its evaluation: `logits` over all action
     /// indices and the value for its side to move. Then backs up.
     pub fn expand(&mut self, reps: &impl Repetitions, logits: &[f32], value: f32) {
+        self.expand_with_turns(reps, logits, value, 0.0);
+    }
+
+    /// [`Tree::expand`] with the network's turns left in the game.
+    pub fn expand_with_turns(&mut self, reps: &impl Repetitions, logits: &[f32], value: f32, turns: f32) {
         let id = self.pending;
         assert_ne!(id, NONE, "no evaluation pending");
         self.pending = NONE;
@@ -594,11 +664,14 @@ impl Tree {
         node.n = 1;
         node.u = value;
         node.q = value;
+        node.turns = turns;
+        node.turns_n = 1;
         if legal.is_empty() {
             // Every continuation is closed off (by repetition): a loss.
             node.terminal = Some(-1.0);
             node.u = -1.0;
             node.q = -1.0;
+            node.turns = 0.0;
         }
         node.edges = legal
             .iter()
@@ -620,7 +693,7 @@ impl Tree {
             .iter()
             .position(|(_, next)| proofs && next.side != state.side && next.terminal_value() == Some(-1.0))
         {
-            prove_win(node, i);
+            prove_win(node, i, 1.0);
         }
         self.backup();
     }
@@ -688,14 +761,16 @@ impl Tree {
     }
 }
 
-/// Makes `node` a proven win through edge `i`: that edge alone remains.
-fn prove_win(node: &mut Node, i: usize) {
+/// Makes `node` a proven win through edge `i`, `turns` turns away: that
+/// edge alone remains.
+fn prove_win(node: &mut Node, i: usize, turns: f32) {
     let mut e = node.edges.swap_remove(i);
     e.prior = 1.0;
     node.edges = vec![e];
     node.terminal = Some(1.0);
     node.u = 1.0;
     node.q = 1.0;
+    node.turns = turns;
 }
 
 /// Priors from the edges' logits at temperature `temp`.
@@ -749,7 +824,7 @@ mod tests {
             if !leaves.is_empty() {
                 batches += 1;
                 let logits = vec![0.0; leaves.len() * NUM_ACTIONS];
-                tree.expand_gathered(&game.reps, &logits, &vec![0.0; leaves.len()]);
+                tree.expand_gathered(&game.reps, &logits, &vec![0.0; leaves.len()], &[]);
             }
         }
         assert!(batches < 400, "{batches} batches for 2000 playouts");
@@ -759,6 +834,69 @@ mod tests {
         assert!(tree.nodes.iter().all(|n| !n.pending));
         let best = root.edges.iter().max_by_key(|e| e.n).unwrap();
         assert_eq!(best.action, Action::Step { from: 40, dir: clew_core::Dir::N });
+    }
+
+    /// Root visits after `playouts` with a network that calls every
+    /// position `value` for gold, with a uniform policy, and says the game
+    /// ends sooner the further north gold's elephant is.
+    fn visits_with_turns_left(cfg: &SearchConfig, value: f32, playouts: u32) -> Vec<(Action, u32)> {
+        use clew_core::board::{ELEPHANT, THEM, US};
+        use clew_core::convert::from_position;
+        use howdah_arimaa::{Color, Position};
+        let ranks =
+            ["r     er", "        ", "        ", "        ", "        ", "        ", "   E    ", "R      R"];
+        let pos = Position::from_short_string(Color::Gold, &format!("[{}]", ranks.concat())).unwrap();
+        let game = Game::from_state(State::at_turn_start(from_position(&pos), Color::Gold), 0);
+        let mut tree = Tree::new();
+        tree.no_proofs = true;
+        tree.turns_known = true;
+        tree.set_root(game.state, &game.reps, cfg.max_nodes);
+        let logits = vec![0.0; NUM_ACTIONS];
+        for _ in 0..playouts {
+            if let Playout::Evaluate(id) = tree.playout(&game.reps, cfg) {
+                let s = &tree.nodes[id as usize].state;
+                let gold = s.side == Color::Gold;
+                let elephant = s.board.bb[if gold { US } else { THEM }][ELEPHANT];
+                let sq = elephant.trailing_zeros() as usize;
+                // Rank 1 is 0; a captured elephant counts as far behind.
+                let rank = if elephant == 0 {
+                    -4
+                } else if gold {
+                    (sq / 8) as i32
+                } else {
+                    7 - (sq / 8) as i32
+                };
+                let turns = 4.0 + 2.0 * (7 - rank) as f32;
+                tree.expand_with_turns(&game.reps, &logits, if gold { value } else { -value }, turns);
+            }
+        }
+        tree.root_node().edges.iter().map(|e| (e.action, e.n)).collect()
+    }
+
+    /// In a won position the turns-left utility sends the search toward
+    /// the actions that end the game sooner; without it they look alike.
+    #[test]
+    fn turns_left_utility_prefers_the_sooner_win() {
+        let north = Action::Step { from: 11, dir: clew_core::Dir::N };
+        let share = |v: &[(Action, u32)]| {
+            let total: u32 = v.iter().map(|e| e.1).sum();
+            v.iter().find(|e| e.0 == north).unwrap().1 as f32 / total as f32
+        };
+        let off = visits_with_turns_left(&SearchConfig::default(), 0.98, 3000);
+        let cfg = SearchConfig { turns_slope: 0.01, ..SearchConfig::default() };
+        let on = visits_with_turns_left(&cfg, 0.98, 3000);
+        assert_eq!(on.iter().max_by_key(|e| e.1).unwrap().0, north, "{on:?}");
+        assert!(share(&on) > 1.5 * share(&off), "on {} off {}", share(&on), share(&off));
+    }
+
+    /// The utility leaves positions that aren't decided alone.
+    #[test]
+    fn turns_left_utility_is_off_below_its_threshold() {
+        let cfg = SearchConfig { turns_slope: 0.01, ..SearchConfig::default() };
+        assert_eq!(
+            visits_with_turns_left(&cfg, 0.5, 1000),
+            visits_with_turns_left(&SearchConfig::default(), 0.5, 1000)
+        );
     }
 
     #[test]

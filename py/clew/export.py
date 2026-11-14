@@ -3,8 +3,9 @@
     python -m clew.export NET.pt OUT.onnx [--check N]
 
 The graph takes ``input`` float32 (batch, planes, 8, 8), with any batch size,
-and returns ``logits`` (batch, NUM_ACTIONS) and ``value`` (batch,) in [-1, 1]
-(the value head's tanh is part of it): only the inference heads. The number
+and returns ``logits`` (batch, NUM_ACTIONS), ``value`` (batch,) in [-1, 1]
+(the value head's tanh is part of it) and ``turns_left`` (batch,), the turns
+left in the game: only what the search uses. The number
 of input planes tells the engine the net's mode (single steps, features).
 Metadata: ``clew_net`` (the checkpoint's file name) and ``clew_flops``
 (nominal FLOPs a position).
@@ -21,7 +22,7 @@ import torch
 import torch.nn as nn
 
 from .match import load
-from .model import Net, count_flops
+from .model import Net, count_flops, play_outputs
 
 OPSET = 18
 
@@ -32,8 +33,7 @@ class Inference(nn.Module):
         self.net = net
 
     def forward(self, x):
-        p, v = self.net(x)
-        return p, torch.tanh(v)
+        return play_outputs(self.net, x)
 
 
 def export(net_path, out_path):
@@ -47,7 +47,7 @@ def export(net_path, out_path):
         (x,),
         out_path,
         input_names=["input"],
-        output_names=["logits", "value"],
+        output_names=["logits", "value", "turns_left"],
         dynamic_shapes={"x": {0: torch.export.Dim("batch", min=1, max=4096)}},
         opset_version=OPSET,
         dynamo=True,
@@ -73,11 +73,13 @@ def check(model, in_planes, out_path, n):
     rng = np.random.default_rng(1)
     x = (rng.random((n, in_planes, 8, 8)) < 0.1).astype(np.float32)
     with torch.inference_mode():
-        p, v = model(torch.from_numpy(x))
-    op, ov = sess.run(None, {"input": x})
+        p, v, t = model(torch.from_numpy(x))
+    op, ov, ot = sess.run(None, {"input": x})
     dp, dv = np.abs(op - p.numpy()).max(), np.abs(ov - v.numpy()).max()
-    print(f"onnxruntime vs torch on {n}: logits max diff {dp:.2e}, value max diff {dv:.2e}")
-    if dp > 1e-3 or dv > 1e-4:
+    dt = np.abs(ot - t.numpy()).max()
+    print(f"onnxruntime vs torch on {n}: logits max diff {dp:.2e}, value max diff {dv:.2e}, "
+          f"turns left max diff {dt:.2e}")
+    if dp > 1e-3 or dv > 1e-4 or dt > 1e-2:
         raise SystemExit("outputs differ")
 
 

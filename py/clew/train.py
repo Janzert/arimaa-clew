@@ -5,6 +5,8 @@ from dataclasses import dataclass, asdict
 import torch
 import torch.nn.functional as F
 
+from .model import TURNS_LEFT_SCALE
+
 
 @dataclass
 class LossWeights:
@@ -40,7 +42,7 @@ def losses(out, batch, w: LossWeights):
         terms["opp_policy"] = out["policy"].sum() * 0
     terms["value"] = F.mse_loss(torch.tanh(out["value"]), batch["value"])
     terms["stv"] = F.mse_loss(out["stv"], batch["stv"])
-    terms["turns_left"] = F.huber_loss(out["turns_left"], batch["turns_left"] / 20.0)
+    terms["turns_left"] = F.huber_loss(out["turns_left"], batch["turns_left"] / TURNS_LEFT_SCALE)
     terms["reason"] = F.cross_entropy(out["reason"], batch["reason"])
     terms["losses"] = F.mse_loss(out["losses"], batch["losses"])
     terms["future"] = F.cross_entropy(out["future"].flatten(2), batch["future"])

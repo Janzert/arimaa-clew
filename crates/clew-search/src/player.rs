@@ -22,7 +22,10 @@ use crate::rng::Rng;
 pub trait Evaluator {
     /// `input` holds `n` positions of `planes` × 8 × 8 float32, row major.
     /// Fills `logits` with `n` × [`NUM_ACTIONS`] raw logits and `values`
-    /// with `n` values in [-1, 1] from the side to move's view.
+    /// with `n` values in [-1, 1] from the side to move's view. A network
+    /// that predicts them fills `turns` with the `n` positions' turns left
+    /// in the game (each side's turn counts one) and otherwise leaves it
+    /// empty.
     fn evaluate(
         &mut self,
         input: &[f32],
@@ -30,6 +33,7 @@ pub trait Evaluator {
         planes: usize,
         logits: &mut Vec<f32>,
         values: &mut Vec<f32>,
+        turns: &mut Vec<f32>,
     ) -> Result<(), String>;
 }
 
@@ -62,20 +66,26 @@ pub struct Player {
     input: Vec<f32>,
     logits: Vec<f32>,
     values: Vec<f32>,
+    turns: Vec<f32>,
 }
+
+/// The turns-left utility's size for play: PUCT adds this much a turn
+/// sooner, in positions already won or lost (see [`SearchConfig`]).
+pub const TURNS_SLOPE: f32 = 0.01;
 
 impl Player {
     pub fn new(seed: u64) -> Player {
         Player {
             game: howdah_arimaa::Game::new(),
             tree: Tree::new(),
-            cfg: SearchConfig::default(),
+            cfg: SearchConfig { turns_slope: TURNS_SLOPE, ..SearchConfig::default() },
             rng: Rng::new(seed),
             single: false,
             features: false,
             input: Vec::new(),
             logits: Vec::new(),
             values: Vec::new(),
+            turns: Vec::new(),
         }
     }
 
@@ -170,6 +180,7 @@ impl Player {
         if start.is_terminal() {
             return Err("the game is over".into());
         }
+        let cfg = &self.cfg;
         let t0 = Instant::now();
         let mut state = start;
         let mut actions: Vec<Action> = Vec::new();
@@ -199,19 +210,19 @@ impl Player {
             } else {
                 None
             };
-            self.tree.set_root(state, &reps, self.cfg.max_nodes);
+            self.tree.set_root(state, &reps, cfg.max_nodes);
             let mut done = 0u32;
             let mut prepared = false;
             loop {
                 if !prepared && self.tree.root_node().evaluated {
-                    self.tree.prepare_root(&self.cfg, false, &mut self.rng);
+                    self.tree.prepare_root(cfg, false, &mut self.rng);
                     prepared = true;
                 }
                 if prepared && (done >= budget || deadline.is_some_and(|d| t0.elapsed().as_secs_f64() >= d)) {
                     break;
                 }
                 let want = if prepared { (budget - done).clamp(1, batch.max(1)) as usize } else { 1 };
-                let (leaves, finished) = self.tree.gather(&reps, &self.cfg, want);
+                let (leaves, finished) = self.tree.gather(&reps, cfg, want);
                 done += finished;
                 total += finished as u64;
                 if leaves.is_empty() {
@@ -228,11 +239,15 @@ impl Player {
                             >= if s.turn == start.turn { 2 } else { 1 };
                     encode(&s, rep, false, &mut self.input[j * size..(j + 1) * size]);
                 }
-                net.evaluate(&self.input, k, size / 64, &mut self.logits, &mut self.values)?;
-                if self.logits.len() != k * NUM_ACTIONS || self.values.len() != k {
+                self.turns.clear();
+                net.evaluate(&self.input, k, size / 64, &mut self.logits, &mut self.values, &mut self.turns)?;
+                if self.logits.len() != k * NUM_ACTIONS
+                    || self.values.len() != k
+                    || !(self.turns.is_empty() || self.turns.len() == k)
+                {
                     return Err("the network's outputs don't match the batch".into());
                 }
-                self.tree.expand_gathered(&reps, &self.logits, &self.values);
+                self.tree.expand_gathered(&reps, &self.logits, &self.values, &self.turns);
                 done += k as u32;
                 total += k as u64;
                 evals += k as u64;

@@ -2,8 +2,9 @@
 //! [`Evaluator`] with a backend picked at run time from those built in.
 //!
 //! The graph takes `input` float32 (batch, planes, 8, 8) and returns
-//! `logits` (batch, NUM_ACTIONS) and `value` (batch,) in [-1, 1]. The
-//! number of input planes gives the net's mode.
+//! `logits` (batch, NUM_ACTIONS), `value` (batch,) in [-1, 1] and, from
+//! exports that have it, `turns_left` (batch,). The number of input planes
+//! gives the net's mode.
 
 use std::path::Path;
 
@@ -124,6 +125,7 @@ mod tract {
             planes: usize,
             logits: &mut Vec<f32>,
             values: &mut Vec<f32>,
+            turns: &mut Vec<f32>,
         ) -> Result<(), String> {
             let x = Tensor::from_shape(&[n, planes, 8, 8], input).map_err(err)?;
             let out = self.plan(n)?.run(tvec!(x.into())).map_err(err)?;
@@ -131,6 +133,10 @@ mod tract {
             logits.extend_from_slice(out[0].try_as_plain_ram().map_err(err)?.as_slice::<f32>().map_err(err)?);
             values.clear();
             values.extend_from_slice(out[1].try_as_plain_ram().map_err(err)?.as_slice::<f32>().map_err(err)?);
+            turns.clear();
+            if let Some(t) = out.get(2) {
+                turns.extend_from_slice(t.try_as_plain_ram().map_err(err)?.as_slice::<f32>().map_err(err)?);
+            }
             Ok(())
         }
     }
@@ -158,6 +164,8 @@ mod ort {
         _env: Environment,
         session: Session,
         in_planes: usize,
+        /// The export has the `turns_left` output.
+        turns: bool,
     }
 
     fn err(e: impl std::fmt::Display) -> String {
@@ -179,7 +187,8 @@ mod ort {
                 .filter(|&d| d > 0)
                 .ok_or("onnxruntime: the net's input has no fixed number of planes")?
                 as usize;
-            Ok(OrtNet { _env: env, session, in_planes })
+            let turns = session.outputs().iter().any(|o| o.name() == "turns_left");
+            Ok(OrtNet { _env: env, session, in_planes, turns })
         }
     }
 
@@ -191,6 +200,7 @@ mod ort {
             planes: usize,
             logits: &mut Vec<f32>,
             values: &mut Vec<f32>,
+            turns: &mut Vec<f32>,
         ) -> Result<(), String> {
             let x = TensorRef::from_array_view(([n, planes, 8, 8], input)).map_err(err)?;
             let out = self.session.run(ort::inputs!["input" => x]).map_err(err)?;
@@ -200,6 +210,11 @@ mod ort {
             logits.extend_from_slice(l);
             values.clear();
             values.extend_from_slice(v);
+            turns.clear();
+            if self.turns {
+                let (_, t) = out["turns_left"].try_extract_tensor::<f32>().map_err(err)?;
+                turns.extend_from_slice(t);
+            }
             Ok(())
         }
     }

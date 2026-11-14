@@ -185,3 +185,17 @@ def test_window_keeps_the_newest_shards_across_loads(tmp_path, monkeypatch):
                 got = got[:, :width]
             assert np.array_equal(got, expect[k]), (g, k)
         assert np.allclose(w.probs, expect["weight"] / expect["weight"].sum())
+
+
+def test_play_outputs_give_the_turns_left_head_in_turns():
+    from clew.model import TURNS_LEFT_SCALE, play_outputs
+
+    torch.manual_seed(2)
+    net = Net(NetConfig(blocks=2, channels=16, head_channels=8, value_hidden=16)).eval()
+    x = (torch.rand(5, net.cfg.in_planes, 8, 8) < 0.1).float()
+    with torch.inference_mode():
+        p, v, t = play_outputs(net, x)
+        out = net(x, aux=True)
+    assert torch.allclose(p, out["policy"], atol=1e-6)
+    assert torch.allclose(v, torch.tanh(out["value"]), atol=1e-6)
+    assert torch.allclose(t, out["turns_left"].clamp(min=0) * TURNS_LEFT_SCALE, atol=1e-5)

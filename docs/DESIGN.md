@@ -77,6 +77,24 @@ history.
   pruning.
 - Proven wins: an action that ends the turn in a win makes its node a
   proven win, and a parent with a proven-won child becomes one.
+- Turns left, in play only (the engine, not self-play): once a game is
+  decided every action's value is near ±1, so nothing told the search to
+  finish, and Clew would step once and pass for a hundred turns against
+  a weak opponent. The net's turns-left head (an auxiliary target, so
+  still from self-play alone) settles it, as Lc0's moves-left head does:
+  each node keeps the mean turns left over its playouts (where a playout
+  ended, plus the turns it took to get there), and among edges valued at
+  0.95 or more from even, PUCT adds 0.01 for each turn an edge is sooner
+  than its node, up to 0.03, for the winning side, and takes it away for
+  the losing side. Positions still in doubt are searched as before.
+  AEI's `turns_slope` sets the size (0 for off). Tried and dropped: a
+  0.9 threshold together with impatience, which multiplied the slope and
+  cap by 1 + 0.25 for each turn a won game's turns left hadn't fallen by
+  one, up to 8 times. Against the same net without the bonus (100 games
+  at 5 s a move) it scored 43–57 (−49 Elo, 95% interval −113 to +12): it
+  finished games it led at 0.9 in 12 plies against 63, but lost two that
+  it led at 0.82–0.94, where impatience had grown large. Against an equal
+  opponent that isn't won.
 - **Gumbel search** (`gumbel`) instead of PUCT: Gumbel-top-16 and
   sequential halving at the root, the deterministic rule below it,
   completed Q-values with the mixed value, and the policy target

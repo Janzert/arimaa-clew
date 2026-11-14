@@ -16,7 +16,8 @@ fn err(e: impl std::fmt::Display) -> PyErr {
 }
 
 /// `evaluate(planes)` takes float32 (n, planes, 8, 8) and returns (logits
-/// float32 (n, NUM_ACTIONS), values float32 (n,) in [-1, 1]).
+/// float32 (n, NUM_ACTIONS), values float32 (n,) in [-1, 1]), and may add
+/// the turns left in the game, float32 (n,), as a third.
 struct PyEvaluator<'a, 'py> {
     py: Python<'py>,
     evaluate: &'a Bound<'py, PyAny>,
@@ -32,10 +33,19 @@ impl PyEvaluator<'_, '_> {
         planes: usize,
         logits: &mut Vec<f32>,
         values: &mut Vec<f32>,
+        turns: &mut Vec<f32>,
     ) -> PyResult<()> {
         let arr = PyArray1::from_slice(self.py, input).reshape([n, planes, 8, 8])?;
         let out = self.evaluate.call1((arr,))?;
-        let (l, v): (PyReadonlyArray2<f32>, PyReadonlyArray1<f32>) = out.extract()?;
+        turns.clear();
+        let (l, v) = if out.len()? == 3 {
+            let (l, v, t): (PyReadonlyArray2<f32>, PyReadonlyArray1<f32>, PyReadonlyArray1<f32>) =
+                out.extract()?;
+            turns.extend_from_slice(t.as_slice().map_err(err)?);
+            (l, v)
+        } else {
+            out.extract::<(PyReadonlyArray2<f32>, PyReadonlyArray1<f32>)>()?
+        };
         logits.clear();
         logits.extend_from_slice(l.as_slice().map_err(err)?);
         values.clear();
@@ -52,8 +62,9 @@ impl Evaluator for PyEvaluator<'_, '_> {
         planes: usize,
         logits: &mut Vec<f32>,
         values: &mut Vec<f32>,
+        turns: &mut Vec<f32>,
     ) -> Result<(), String> {
-        self.call(input, n, planes, logits, values).map_err(|e| {
+        self.call(input, n, planes, logits, values, turns).map_err(|e| {
             let text = e.to_string();
             self.error = Some(e);
             text
@@ -79,6 +90,13 @@ impl Engine {
 
     fn new_game(&mut self) {
         self.player.new_game();
+    }
+
+    /// The turns-left utility's size: what PUCT adds a turn sooner in
+    /// positions already won or lost, with a net that gives turns left.
+    /// 0 turns it off.
+    fn set_turns_slope(&mut self, slope: f32) {
+        self.player.cfg.turns_slope = slope;
     }
 
     /// AEI's `setposition`: side `g` or `s` and a short board (`[...]`).
@@ -109,7 +127,8 @@ impl Engine {
     /// Searches the whole turn (or setup) one decision at a time and returns
     /// (notation, root value of the first decision, total playouts).
     /// `evaluate(planes)` takes float32 (n, planes, 8, 8) and returns
-    /// (logits float32 (n, NUM_ACTIONS), values float32 (n,) in [-1, 1]);
+    /// (logits float32 (n, NUM_ACTIONS), values float32 (n,) in [-1, 1])
+    /// and optionally the turns left in the game, float32 (n,), as a third;
     /// up to `batch` positions go in one call (virtual loss).
     #[pyo3(signature = (evaluate, visits, seconds = 0.0, setup_visits = 0, batch = 16))]
     fn search_turn(
