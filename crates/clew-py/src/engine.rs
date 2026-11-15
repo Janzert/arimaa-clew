@@ -105,6 +105,12 @@ impl Engine {
         self.player.setup_temp = temp;
     }
 
+    /// Search a move's whole turn from one root (`search_turn`'s `visits`
+    /// then counts for the turn) instead of a decision at a time.
+    fn set_whole_turn(&mut self, on: bool) {
+        self.player.whole_turn = on;
+    }
+
     /// AEI's `setposition`: side `g` or `s` and a short board (`[...]`).
     fn set_position(&mut self, side: &str, board: &str) -> PyResult<()> {
         self.player.set_position(side, board).map_err(err)

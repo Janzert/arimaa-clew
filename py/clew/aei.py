@@ -12,7 +12,10 @@ position's value for each turn sooner the game should end, so a won game is
 finished and not sat on; 0.01 by default, 0 for off), ``setup_temp`` (sample
 each setup decision from the search's visits at this temperature, from a
 random seed, so play tests at fixed visits don't repeat one game; 0, the
-default, plays the most visited), and the
+default, plays the most visited), ``whole_turn`` (1 searches a move's
+whole turn from one root, the most visited path played, with ``visits``
+the turn's playouts instead of a decision's; 0, the default, searches a
+decision at a time; setups always go a decision at a time), and the
 standard time-control options, which set each turn's time: with visits a
 cap, with visits 0 the budget, except in a setup, which always searches
 ``setup_visits`` (AEI gives only the move time, but a setup gets more).
@@ -158,6 +161,8 @@ class Aei:
                         self.batch = int(value)
                     elif name == "setup_temp":
                         self.engine.set_setup_temp(float(value))
+                    elif name == "whole_turn":
+                        self.engine.set_whole_turn(value.lower() in ("1", "true", "yes", "on"))
                     elif name == "turns_slope":
                         self.engine.set_turns_slope(float(value))
                     elif name in TIME_OPTIONS:

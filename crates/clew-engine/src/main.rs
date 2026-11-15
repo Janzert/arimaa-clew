@@ -12,7 +12,10 @@
 //! `setup_visits`, `batch`, `turns_slope` (the turns-left utility's size,
 //! 0 for off), `setup_temp` (sample setups from the search's visits at
 //! this temperature, from a seed that differs each run; 0, the default,
-//! plays the most visited), and the standard time controls
+//! plays the most visited), `whole_turn` (1 searches a move's whole turn
+//! from one root and plays the most visited path, with `visits` the
+//! turn's playouts; 0, the default, a decision at a time; setups always go
+//! a decision at a time), and the standard time controls
 //! (a setup always searches `setup_visits`, whatever the time).
 //!
 //! With `visits` 0 and no time control, `go` analyses (this engine only,
@@ -333,6 +336,13 @@ impl Aei {
                     "setup_temp" => {
                         self.player.setup_temp =
                             value.parse().map_err(|_| format!("{name}: not a number: {value}"))?;
+                    }
+                    "whole_turn" => {
+                        self.player.whole_turn = match value.to_ascii_lowercase().as_str() {
+                            "1" | "true" | "yes" | "on" => true,
+                            "0" | "false" | "no" | "off" => false,
+                            _ => return Err(format!("{name}: not a boolean: {value}")),
+                        };
                     }
                     "turns_slope" => {
                         self.player.cfg.turns_slope =

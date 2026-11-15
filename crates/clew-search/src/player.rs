@@ -63,6 +63,10 @@ pub struct Player {
     /// the arena does), to vary otherwise identical games in play tests;
     /// 0 plays the most visited.
     pub setup_temp: f64,
+    /// Play searches the whole turn from one root ([`Player::analyse`]'s
+    /// search, bounded by the turn's playouts and time) instead of a
+    /// decision at a time. Setups still go a decision at a time.
+    pub whole_turn: bool,
     /// Search single steps (for nets trained that way, experiment E3).
     single: bool,
     /// Give the net the rules-derived features (experiment E10).
@@ -85,6 +89,7 @@ impl Player {
             cfg: SearchConfig { turns_slope: TURNS_SLOPE, ..SearchConfig::default() },
             rng: Rng::new(seed),
             setup_temp: 0.0,
+            whole_turn: false,
             single: false,
             features: false,
             input: Vec::new(),
@@ -191,6 +196,11 @@ impl Player {
     /// [`Player::search_turn`], asking `stop` between batches: once it
     /// says to stop, the turn is finished with at most [`FINISH_VISITS`]
     /// playouts a decision (AEI's `stop`, "move now").
+    ///
+    /// With [`Player::whole_turn`] a move (not a setup) is one search from
+    /// the turn's root instead, of `visits` playouts in all, stopping at
+    /// `seconds` when that's above 0, or at `stop`; the turn played is its
+    /// most visited path ([`Player::analyse`]).
     pub fn search_turn_until(
         &mut self,
         net: &mut (impl Evaluator + ?Sized),
@@ -200,6 +210,17 @@ impl Player {
         batch: u32,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<TurnResult, String> {
+        if self.whole_turn && !self.in_setup() {
+            let t0 = Instant::now();
+            let mut control = || {
+                if stop() || (seconds > 0.0 && t0.elapsed().as_secs_f64() >= seconds) {
+                    Control::Stop
+                } else {
+                    Control::Continue
+                }
+            };
+            return self.analyse(net, visits, setup_visits, batch, &mut control, &mut |_| {});
+        }
         let (start, reps) = self.clew_state();
         let start = start.with_single(self.single);
         if start.is_terminal() {
@@ -625,5 +646,36 @@ mod tests {
         // At most a batch past FINISH_VISITS a decision, four decisions.
         assert!(r.playouts <= 4 * (FINISH_VISITS as u64 + 8), "{}", r.playouts);
         p.make_move(&r.notation).unwrap();
+    }
+
+    #[test]
+    fn whole_turn_searches_one_root() {
+        let mut p = opened();
+        p.whole_turn = true;
+        let r = p.search_turn(&mut Flat, 400, 0.0, 64, 8).unwrap();
+        // The turn's playouts, a batch over at most, then at most
+        // FINISH_VISITS (plus a batch) for each of four decisions.
+        assert!(r.playouts >= 400, "{}", r.playouts);
+        assert!(r.playouts <= 408 + 4 * (FINISH_VISITS as u64 + 8), "{}", r.playouts);
+        p.make_move(&r.notation).unwrap();
+        // Per decision it would be about 400 a decision.
+        let mut q = opened();
+        let r = q.search_turn(&mut Flat, 400, 0.0, 64, 8).unwrap();
+        assert!(r.playouts >= 1200, "{}", r.playouts);
+    }
+
+    #[test]
+    fn whole_turn_stops_and_keeps_setups_per_decision() {
+        let mut p = opened();
+        p.whole_turn = true;
+        let r = p.search_turn_until(&mut Flat, 1_000_000, 0.0, 64, 8, &mut || true).unwrap();
+        assert!(r.playouts <= 8 + 4 * (FINISH_VISITS as u64 + 8), "{}", r.playouts);
+        p.make_move(&r.notation).unwrap();
+        // A setup searches setup_visits a placement, as before.
+        let mut s = Player::new(3);
+        s.whole_turn = true;
+        let r = s.search_turn(&mut Flat, 1_000_000, 0.0, 4, 8).unwrap();
+        assert!(r.playouts < 16 * 16, "{}", r.playouts);
+        s.make_move(&r.notation).unwrap();
     }
 }
