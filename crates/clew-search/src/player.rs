@@ -329,6 +329,7 @@ impl Player {
             report(&Analysis {
                 value: r.value,
                 proven: false,
+                turns: 0.0,
                 playouts: r.playouts,
                 evals: r.evals,
                 seconds: t0.elapsed().as_secs_f64(),
@@ -459,6 +460,7 @@ impl Player {
         Analysis {
             value: root.q,
             proven: root.terminal == Some(1.0),
+            turns: root.turns,
             playouts,
             evals,
             seconds: t0.elapsed().as_secs_f64(),
@@ -499,6 +501,9 @@ pub struct Analysis {
     pub value: f32,
     /// The root is a proven win for the mover.
     pub proven: bool,
+    /// The root's turns left in the game (each side's turn counts one;
+    /// a proven win's count is exact).
+    pub turns: f32,
     pub playouts: u64,
     pub evals: u64,
     pub seconds: f64,

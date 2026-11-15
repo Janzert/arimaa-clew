@@ -17,7 +17,13 @@
 //! playouts, or a proven result), sends `info` lines with the score, the
 //! playouts as `nodes`, `time`, the PV's steps as `depth` and the PV
 //! (later turns after `g`/`s`) twice a second, and answers `stop` with
-//! the PV's first turn. `stop` during play moves now. Commands are read
+//! the PV's first turn. `stop` during play moves now.
+//!
+//! Scores: `info winrate` is the mover's chance of winning, (value + 1) / 2,
+//! and `info score` the same chance in centi-rabbits, 300 ln(p / (1 − p))
+//! (Howdah's eval bar's scale, where a rabbit up is about 58%), with p kept
+//! within 0.1% and 99.9%. A proven win also sends `info proven win N`, N
+//! being the mover's turns to it counting this one. Commands are read
 //! on their own thread, so `isready` is answered during a search; others
 //! wait for it to end.
 //!
@@ -243,7 +249,7 @@ impl Aei {
             },
         )?;
         let secs = t0.elapsed().as_secs_f64();
-        say(&format!("info score {}", (r.value * 1000.0).round() as i64));
+        say_value(r.value);
         say(&format!(
             "log playouts {}, value {:+.3}, {:.0} evals/s",
             r.playouts,
@@ -351,7 +357,13 @@ impl Aei {
 /// An analysis's `info` lines. Turns after the first start with their
 /// side, as AEI's PVs do.
 fn report(a: &Analysis, side: &str) {
-    say(&format!("info score {}", (a.value * 1000.0).round() as i64));
+    say_value(a.value);
+    if a.proven {
+        // Each side's turn counts one in `turns`; the mover's own turns,
+        // this one first, are every other one.
+        let turns = (a.turns.round().max(1.0) as u32).div_ceil(2);
+        say(&format!("info proven win {turns}"));
+    }
     say(&format!("info depth {}", a.pv_steps));
     say(&format!("info nodes {}", a.playouts));
     say(&format!("info time {:.3}", a.seconds));
@@ -366,6 +378,26 @@ fn report(a: &Analysis, side: &str) {
     if !pv.is_empty() {
         say(&format!("info pv {pv}"));
     }
+}
+
+/// The mover's chance of winning for a value in [-1, 1].
+fn win_rate(value: f32) -> f64 {
+    ((f64::from(value) + 1.0) / 2.0).clamp(0.0, 1.0)
+}
+
+/// A chance of winning in centi-rabbits, on Howdah's eval bar's scale: a
+/// logistic, 300 a factor of e in the odds, the chance kept within 0.1%
+/// and 99.9% (about ±2072).
+fn centi_rabbits(win_rate: f64) -> i64 {
+    let p = win_rate.clamp(0.001, 0.999);
+    (300.0 * (p / (1.0 - p)).ln()).round() as i64
+}
+
+/// A value as `info score` and `info winrate`.
+fn say_value(value: f32) {
+    let p = win_rate(value);
+    say(&format!("info score {}", centi_rabbits(p)));
+    say(&format!("info winrate {p:.3}"));
 }
 
 fn run_aei(a: &Args) -> Result<(), String> {
@@ -479,5 +511,20 @@ fn main() -> ExitCode {
             eprintln!("clew: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scores_follow_the_win_rate() {
+        assert_eq!((win_rate(0.0), centi_rabbits(0.5)), (0.5, 0));
+        assert_eq!(win_rate(-1.0), 0.0);
+        // A value of 0.27 is a 63.5% chance, +1.66 rabbits.
+        assert_eq!(centi_rabbits(win_rate(0.27)), 166);
+        assert_eq!(centi_rabbits(win_rate(-0.27)), -166);
+        assert_eq!((centi_rabbits(1.0), centi_rabbits(0.0)), (2072, -2072));
     }
 }
