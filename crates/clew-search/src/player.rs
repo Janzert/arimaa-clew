@@ -63,10 +63,13 @@ pub struct Player {
     /// the arena does), to vary otherwise identical games in play tests;
     /// 0 plays the most visited.
     pub setup_temp: f64,
-    /// Play searches the whole turn from one root ([`Player::analyse`]'s
+    /// Play searches a move's whole turn from one root ([`Player::analyse`]'s
     /// search, bounded by the turn's playouts and time) instead of a
-    /// decision at a time. Setups still go a decision at a time.
+    /// decision at a time. On by default.
     pub whole_turn: bool,
+    /// The same for a setup: one search of `setup_visits` playouts for the
+    /// whole setup instead of that many a placement. Off by default.
+    pub whole_setup: bool,
     /// Search single steps (for nets trained that way, experiment E3).
     single: bool,
     /// Give the net the rules-derived features (experiment E10).
@@ -89,7 +92,8 @@ impl Player {
             cfg: SearchConfig { turns_slope: TURNS_SLOPE, ..SearchConfig::default() },
             rng: Rng::new(seed),
             setup_temp: 0.0,
-            whole_turn: false,
+            whole_turn: true,
+            whole_setup: false,
             single: false,
             features: false,
             input: Vec::new(),
@@ -178,8 +182,10 @@ impl Player {
         self.clew_state().0.is_setup()
     }
 
-    /// Searches the whole turn (or setup) one decision at a time: `visits`
-    /// playouts a decision (`setup_visits` for setup decisions when not 0),
+    /// Searches the turn (or setup), from one root ([`Player::whole_turn`],
+    /// [`Player::whole_setup`]; see [`Player::search_turn_until`]) or one
+    /// decision at a time: `visits` playouts a decision (`setup_visits`
+    /// for setup decisions when not 0),
     /// stopping each decision at its share of `seconds` when that's above
     /// 0 (not a setup decision when `setup_visits` is set). Up to `batch` positions go to the network at once (virtual loss).
     pub fn search_turn(
@@ -197,10 +203,12 @@ impl Player {
     /// says to stop, the turn is finished with at most [`FINISH_VISITS`]
     /// playouts a decision (AEI's `stop`, "move now").
     ///
-    /// With [`Player::whole_turn`] a move (not a setup) is one search from
-    /// the turn's root instead, of `visits` playouts in all, stopping at
-    /// `seconds` when that's above 0, or at `stop`; the turn played is its
-    /// most visited path ([`Player::analyse`]).
+    /// With [`Player::whole_turn`] a move is one search from the turn's
+    /// root instead, of `visits` playouts in all, stopping at `seconds`
+    /// when that's above 0, or at `stop`; the turn played is its most
+    /// visited path ([`Player::analyse`]). [`Player::whole_setup`] does the
+    /// same for a setup with `setup_visits` (when not 0) in all and no
+    /// time limit, and samples each placement at `setup_temp`.
     pub fn search_turn_until(
         &mut self,
         net: &mut (impl Evaluator + ?Sized),
@@ -210,7 +218,11 @@ impl Player {
         batch: u32,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<TurnResult, String> {
-        if self.whole_turn && !self.in_setup() {
+        let setup = self.in_setup();
+        if if setup { self.whole_setup } else { self.whole_turn } {
+            let by_setup_visits = setup && setup_visits > 0;
+            let budget = if by_setup_visits { setup_visits } else { visits };
+            let seconds = if by_setup_visits { 0.0 } else { seconds };
             let t0 = Instant::now();
             let mut control = || {
                 if stop() || (seconds > 0.0 && t0.elapsed().as_secs_f64() >= seconds) {
@@ -219,7 +231,7 @@ impl Player {
                     Control::Continue
                 }
             };
-            return self.analyse(net, visits, setup_visits, batch, &mut control, &mut |_| {});
+            return self.analyse(net, budget, setup_visits, batch, &mut control, &mut |_| {});
         }
         let (start, reps) = self.clew_state();
         let start = start.with_single(self.single);
@@ -351,7 +363,9 @@ impl Player {
     /// for it and once at the end. The turn to play is then the PV's first
     /// turn, finished with a short search of each decision the analysis
     /// left without [`FINISH_VISITS`] playouts. In a setup it's
-    /// [`Player::search_turn`] with `setup_visits`, reported at the end.
+    /// [`Player::search_turn`] with `setup_visits`, reported at the end,
+    /// unless [`Player::whole_setup`]: then the setup is searched as a
+    /// move is, its placements sampled at `setup_temp` when that's above 0.
     pub fn analyse(
         &mut self,
         net: &mut (impl Evaluator + ?Sized),
@@ -362,7 +376,7 @@ impl Player {
         report: &mut dyn FnMut(&Analysis),
     ) -> Result<TurnResult, String> {
         let t0 = Instant::now();
-        if self.in_setup() {
+        if self.in_setup() && !self.whole_setup {
             let r = self.search_turn(net, setup_visits.max(1), 0.0, setup_visits.max(1), batch)?;
             report(&Analysis {
                 value: r.value,
@@ -435,7 +449,14 @@ impl Player {
                 total += playouts as u64;
                 evals += evaluated as u64;
             }
-            let best = self.tree.best_edge(self.tree.root).ok_or("no legal action")?;
+            let root = self.tree.root_node();
+            let best = if state.is_setup() && self.setup_temp > 0.0 && root.terminal.is_none() {
+                let w: Vec<f64> =
+                    root.edges.iter().map(|e| (e.n as f64).powf(1.0 / self.setup_temp)).collect();
+                self.rng.weighted(&w)
+            } else {
+                self.tree.best_edge(self.tree.root).ok_or("no legal action")?
+            };
             let action = self.tree.root_node().edges[best].action;
             state = state.play(action, &reps).ok_or("search chose an illegal action")?;
             actions.push(action);
@@ -642,6 +663,7 @@ mod tests {
     #[test]
     fn stop_finishes_the_turn_quickly() {
         let mut p = opened();
+        p.whole_turn = false;
         let r = p.search_turn_until(&mut Flat, 1_000_000, 0.0, 64, 8, &mut || true).unwrap();
         // At most a batch past FINISH_VISITS a decision, four decisions.
         assert!(r.playouts <= 4 * (FINISH_VISITS as u64 + 8), "{}", r.playouts);
@@ -651,7 +673,7 @@ mod tests {
     #[test]
     fn whole_turn_searches_one_root() {
         let mut p = opened();
-        p.whole_turn = true;
+        assert!(p.whole_turn, "on by default");
         let r = p.search_turn(&mut Flat, 400, 0.0, 64, 8).unwrap();
         // The turn's playouts, a batch over at most, then at most
         // FINISH_VISITS (plus a batch) for each of four decisions.
@@ -660,6 +682,7 @@ mod tests {
         p.make_move(&r.notation).unwrap();
         // Per decision it would be about 400 a decision.
         let mut q = opened();
+        q.whole_turn = false;
         let r = q.search_turn(&mut Flat, 400, 0.0, 64, 8).unwrap();
         assert!(r.playouts >= 1200, "{}", r.playouts);
     }
@@ -677,5 +700,33 @@ mod tests {
         let r = s.search_turn(&mut Flat, 1_000_000, 0.0, 4, 8).unwrap();
         assert!(r.playouts < 16 * 16, "{}", r.playouts);
         s.make_move(&r.notation).unwrap();
+    }
+
+    #[test]
+    fn whole_setup_searches_the_setup_from_one_root() {
+        let mut s = Player::new(3);
+        assert!(!s.whole_setup, "off by default");
+        s.whole_setup = true;
+        s.setup_temp = 0.3;
+        let r = s.search_turn(&mut Flat, 1_000_000, 5.0, 1000, 8).unwrap();
+        // The setup's playouts, then at most FINISH_VISITS (plus a batch)
+        // for each of 15 placements with a choice.
+        assert!(r.playouts >= 1000, "{}", r.playouts);
+        assert!(r.playouts <= 1008 + 15 * (FINISH_VISITS as u64 + 8), "{}", r.playouts);
+        s.make_move(&r.notation).unwrap();
+        // Sampled at the temperature: different seeds give different setups.
+        let setups: HashSet<String> = (0..6)
+            .map(|seed| {
+                let mut p = Player::new(seed);
+                p.whole_setup = true;
+                p.setup_temp = 0.3;
+                p.search_turn(&mut Flat, 0, 0.0, 400, 8).unwrap().notation
+            })
+            .collect();
+        assert!(setups.len() > 1, "{setups:?}");
+        // Silver's setup too, after gold's.
+        let r = s.search_turn(&mut Flat, 0, 0.0, 400, 8).unwrap();
+        s.make_move(&r.notation).unwrap();
+        assert!(!s.in_setup());
     }
 }

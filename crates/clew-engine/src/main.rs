@@ -8,14 +8,15 @@
 //!
 //! Without `--net` it loads `clew.onnx` next to the executable. The AEI
 //! options and time handling are those of Python's `clew.aei`: `visits`
-//! (playouts a decision; 0 searches by time alone), `max_visits`,
-//! `setup_visits`, `batch`, `turns_slope` (the turns-left utility's size,
+//! (playouts a turn, or a decision with `whole_turn` 0; 0 searches by
+//! time alone), `max_visits`, `setup_visits`, `batch`, `turns_slope` (the turns-left utility's size,
 //! 0 for off), `setup_temp` (sample setups from the search's visits at
 //! this temperature, from a seed that differs each run; 0, the default,
-//! plays the most visited), `whole_turn` (1 searches a move's whole turn
-//! from one root and plays the most visited path, with `visits` the
-//! turn's playouts; 0, the default, a decision at a time; setups always go
-//! a decision at a time), and the standard time controls
+//! plays the most visited), `whole_turn` (1, the default, searches a
+//! move's whole turn from one root and plays the most visited path; 0 a
+//! decision at a time), `whole_setup` (the same for a setup, with
+//! `setup_visits` in all; 0, the default, that many a placement), and the
+//! standard time controls
 //! (a setup always searches `setup_visits`, whatever the time).
 //!
 //! With `visits` 0 and no time control, `go` analyses (this engine only,
@@ -54,8 +55,9 @@ use clew_search::player::{Analysis, Control, Player};
 
 use net::Net;
 
-/// A decision's playouts when searching by time, at most (memory, not time).
-const MAX_VISITS: u32 = 2_000_000;
+/// A turn's playouts when searching by time, at most (memory, not time:
+/// ~0.5 KB a playout, so ~4 GB).
+const MAX_VISITS: u32 = 8_000_000;
 /// Seconds between an analysis's reports, and before its first.
 const REPORT_EVERY: f64 = 0.5;
 const FIRST_REPORT: f64 = 0.1;
@@ -94,7 +96,7 @@ fn parse_args() -> Result<Args, String> {
         net: None,
         backend: net::BACKENDS.first().copied().unwrap_or("").into(),
         threads: 0,
-        visits: 400,
+        visits: 1600,
         setup_visits: 64,
         max_visits: MAX_VISITS,
         batches: vec![1, 8, 32, 128],
@@ -337,13 +339,8 @@ impl Aei {
                         self.player.setup_temp =
                             value.parse().map_err(|_| format!("{name}: not a number: {value}"))?;
                     }
-                    "whole_turn" => {
-                        self.player.whole_turn = match value.to_ascii_lowercase().as_str() {
-                            "1" | "true" | "yes" | "on" => true,
-                            "0" | "false" | "no" | "off" => false,
-                            _ => return Err(format!("{name}: not a boolean: {value}")),
-                        };
-                    }
+                    "whole_turn" => self.player.whole_turn = boolean(name, value)?,
+                    "whole_setup" => self.player.whole_setup = boolean(name, value)?,
                     "turns_slope" => {
                         self.player.cfg.turns_slope =
                             value.parse().map_err(|_| format!("{name}: not a number: {value}"))?;
@@ -400,6 +397,15 @@ fn report(a: &Analysis, side: &str) {
     }
     if !pv.is_empty() {
         say(&format!("info pv {pv}"));
+    }
+}
+
+/// An AEI option's boolean value.
+fn boolean(name: &str, value: &str) -> Result<bool, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(format!("{name}: not a boolean: {value}")),
     }
 }
 

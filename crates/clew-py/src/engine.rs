@@ -106,9 +106,16 @@ impl Engine {
     }
 
     /// Search a move's whole turn from one root (`search_turn`'s `visits`
-    /// then counts for the turn) instead of a decision at a time.
+    /// then counts for the turn; on by default) instead of a decision at
+    /// a time.
     fn set_whole_turn(&mut self, on: bool) {
         self.player.whole_turn = on;
+    }
+
+    /// The same for a setup (`setup_visits` for the whole setup; off by
+    /// default).
+    fn set_whole_setup(&mut self, on: bool) {
+        self.player.whole_setup = on;
     }
 
     /// AEI's `setposition`: side `g` or `s` and a short board (`[...]`).
@@ -136,8 +143,9 @@ impl Engine {
         self.player.side_to_move()
     }
 
-    /// Searches the whole turn (or setup) one decision at a time and returns
-    /// (notation, root value of the first decision, total playouts).
+    /// Searches the turn (or setup), from one root or a decision at a time
+    /// (`set_whole_turn`, `set_whole_setup`), and returns (notation, root
+    /// value, total playouts).
     /// `evaluate(planes)` takes float32 (n, planes, 8, 8) and returns
     /// (logits float32 (n, NUM_ACTIONS), values float32 (n,) in [-1, 1])
     /// and optionally the turns left in the game, float32 (n,), as a third;

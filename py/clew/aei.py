@@ -1,26 +1,29 @@
 """Clew as an AEI engine.
 
-    python -m clew.aei --net NET.pt [--visits 400] [--device cuda]
+    python -m clew.aei --net NET.pt [--visits 1600] [--device cuda]
 
-Options over AEI (``setoption name X value Y``): ``visits`` (playouts per
-decision; 0 searches by time alone), ``max_visits`` (the cap on a decision's
-playouts when searching by time, which bounds the tree's memory: about 0.5
-KB a playout, so the default 2M is ~1 GB), ``setup_visits``, ``batch``
+Options over AEI (``setoption name X value Y``): ``visits`` (playouts a
+turn, or a decision with ``whole_turn`` 0; 0 searches by time alone),
+``max_visits`` (the cap on those playouts when searching by time, which
+bounds the tree's memory: about 0.5 KB a playout, so the default 8M is ~4
+GB), ``setup_visits`` (a placement's, or the setup's with ``whole_setup``),
+``batch``
 (positions per network call, with virtual loss; 32 by default),
 ``turns_slope`` (the turns-left utility: what the search adds to a won
 position's value for each turn sooner the game should end, so a won game is
 finished and not sat on; 0.01 by default, 0 for off), ``setup_temp`` (sample
 each setup decision from the search's visits at this temperature, from a
 random seed, so play tests at fixed visits don't repeat one game; 0, the
-default, plays the most visited), ``whole_turn`` (1 searches a move's
-whole turn from one root, the most visited path played, with ``visits``
-the turn's playouts instead of a decision's; 0, the default, searches a
-decision at a time; setups always go a decision at a time), and the
+default, plays the most visited), ``whole_turn`` (1, the default,
+searches a move's whole turn from one root and plays the most visited
+path; 0 searches a decision at a time, each with ``visits``),
+``whole_setup`` (1 does the same for a setup, ``setup_visits`` in all and
+each placement sampled at ``setup_temp``; 0, the default, searches each
+placement with ``setup_visits``), and the
 standard time-control options, which set each turn's time: with visits a
 cap, with visits 0 the budget, except in a setup, which always searches
 ``setup_visits`` (AEI gives only the move time, but a setup gets more).
-With visits 0 and no time control, a turn gets ``FALLBACK_VISITS`` a
-decision. Searches stop at their own deadline;
+With visits 0 and no time control, a turn gets ``FALLBACK_VISITS``. Searches stop at their own deadline;
 ``stop`` and pondering are accepted and ignored.
 
 Scores, as the standalone engine (``clew-engine``) sends them: ``info
@@ -49,8 +52,8 @@ TIME_OPTIONS = {
 
 
 # A decision's playouts when searching by time, at most (memory, not time).
-MAX_VISITS = 2_000_000
-FALLBACK_VISITS = 800
+MAX_VISITS = 8_000_000
+FALLBACK_VISITS = 3200
 
 
 def say(line):
@@ -190,6 +193,8 @@ class Aei:
                         self.engine.set_setup_temp(float(value))
                     elif name == "whole_turn":
                         self.engine.set_whole_turn(value.lower() in ("1", "true", "yes", "on"))
+                    elif name == "whole_setup":
+                        self.engine.set_whole_setup(value.lower() in ("1", "true", "yes", "on"))
                     elif name == "turns_slope":
                         self.engine.set_turns_slope(float(value))
                     elif name in TIME_OPTIONS:
@@ -214,9 +219,9 @@ class Aei:
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--net", required=True)
-    ap.add_argument("--visits", type=int, default=400, help="playouts per decision; 0 searches by time")
+    ap.add_argument("--visits", type=int, default=1600, help="playouts a turn; 0 searches by time")
     ap.add_argument("--setup-visits", type=int, default=64)
-    ap.add_argument("--max-visits", type=int, default=MAX_VISITS, help="cap on a decision's playouts by time")
+    ap.add_argument("--max-visits", type=int, default=MAX_VISITS, help="cap on a turn's playouts by time")
     ap.add_argument("--device", help="cuda when there is one, else cpu")
     args = ap.parse_args(argv)
     a = Aei(args.net, args.device, args.visits, args.setup_visits, lazy=True)

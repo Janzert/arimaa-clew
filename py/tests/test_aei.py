@@ -58,7 +58,9 @@ def test_max_visits_caps_a_search_by_time(capsys):
     t0 = time.time()
     a.go()
     assert time.time() - t0 < 5
-    assert bestmove(capsys)[1] <= (50 + 32) * 4  # a batch can overshoot each of 4 decisions
+    # A batch can overshoot the turn's 50, then the finishing searches of at
+    # most 4 decisions (32 playouts and a batch each).
+    assert bestmove(capsys)[1] <= 50 + 32 + 4 * (32 + 32)
 
 
 def test_setposition_keeps_the_boards_empty_squares(capsys):
