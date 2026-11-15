@@ -2,7 +2,7 @@
 
 import time
 
-from clew.aei import FALLBACK_VISITS, Aei
+from clew.aei import FALLBACK_VISITS, Aei, centi_rabbits, win_rate
 
 
 def bestmove(capsys):
@@ -85,3 +85,20 @@ def test_aei_is_answered_before_the_net_is_loaded(capsys):
     assert a.handle("isready\n")
     assert capsys.readouterr().out.splitlines()[-1] == "readyok"
     assert a.net is not None
+
+
+def test_scores_match_the_standalone_engine(capsys):
+    assert win_rate(0.0) == 0.5 and win_rate(1.0) == 1.0 and win_rate(-1.0) == 0.0
+    assert centi_rabbits(0.5) == 0
+    assert centi_rabbits(1.0) == 2072 and centi_rabbits(0.0) == -2072
+    # A rabbit up, about 58%, is about 100 on the eval bar.
+    assert abs(centi_rabbits(0.58) - 97) <= 1
+    a = Aei("uniform", "cpu", visits=16, setup_visits=8)
+    a.engine.new_game()
+    a.go()
+    out = capsys.readouterr().out.splitlines()
+    score = int(next(l for l in out if l.startswith("info score")).split()[2])
+    rate = float(next(l for l in out if l.startswith("info winrate")).split()[2])
+    assert 0.0 <= rate <= 1.0
+    # The win rate is sent to 3 places, the score from the exact chance.
+    assert centi_rabbits(rate - 0.0005) <= score <= centi_rabbits(rate + 0.0005)

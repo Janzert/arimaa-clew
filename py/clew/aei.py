@@ -23,12 +23,19 @@ With visits 0 and no time control, a turn gets ``FALLBACK_VISITS`` a
 decision. Searches stop at their own deadline;
 ``stop`` and pondering are accepted and ignored.
 
+Scores, as the standalone engine (``clew-engine``) sends them: ``info
+winrate`` is the mover's chance of winning, (value + 1) / 2, and ``info
+score`` the same chance in centi-rabbits, 300 ln(p / (1 - p)) (Howdah's eval
+bar's scale, where a rabbit up is about 58%), with p kept within 0.1% and
+99.9%.
+
 Run as a program it answers ``aei`` at once and only then imports PyTorch and
 loads the net (several seconds on a cold start), on the next command:
 controllers allow only a few seconds for ``aeiok`` but more for ``readyok``.
 """
 
 import argparse
+import math
 import os
 import sys
 
@@ -49,6 +56,26 @@ FALLBACK_VISITS = 800
 def say(line):
     sys.stdout.write(line + "\n")
     sys.stdout.flush()
+
+
+def win_rate(value):
+    """The mover's chance of winning for a value in [-1, 1]."""
+    return min(max((value + 1) / 2, 0.0), 1.0)
+
+
+def centi_rabbits(p):
+    """A chance of winning in centi-rabbits, on Howdah's eval bar's scale: a
+    logistic, 300 a factor of e in the odds, the chance kept within 0.1% and
+    99.9% (about +-2072)."""
+    p = min(max(p, 0.001), 0.999)
+    return int(round(300 * math.log(p / (1 - p))))
+
+
+def say_value(value):
+    """A value as ``info score`` and ``info winrate``."""
+    p = win_rate(value)
+    say(f"info score {centi_rabbits(p)}")
+    say(f"info winrate {p:.3f}")
 
 
 class Aei:
@@ -117,7 +144,7 @@ class Aei:
         move, q, playouts = self.engine.search_turn(
             self.evaluate, visits, seconds, self.setup_visits, self.batch
         )
-        say(f"info score {int(round(q * 1000))}")
+        say_value(q)
         say(f"log playouts {playouts}, value {q:+.3f}")
         say(f"bestmove {move}")
 
