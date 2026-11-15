@@ -269,7 +269,8 @@ impl Player {
                 // A proven loss: hold out longest.
                 self.tree.best_edge(self.tree.root).unwrap()
             } else if state.is_setup() && self.setup_temp > 0.0 {
-                let w: Vec<f64> = root.edges.iter().map(|e| (e.n as f64).powf(1.0 / self.setup_temp)).collect();
+                let w: Vec<f64> =
+                    root.edges.iter().map(|e| (e.n as f64).powf(1.0 / self.setup_temp)).collect();
                 self.rng.weighted(&w)
             } else {
                 (0..root.edges.len()).max_by_key(|&j| (root.edges[j].n, -(j as i64))).unwrap()

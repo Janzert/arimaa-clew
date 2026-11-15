@@ -417,10 +417,9 @@ fn run_aei(a: &Args) -> Result<(), String> {
     let (net, path) = load(a)?;
     let (single, features) = net::input_mode(net.in_planes())?;
     // The seed only matters to sampled setups (`setup_temp`).
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64)
-        ^ ((std::process::id() as u64) << 32);
+    let seed =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
+            ^ ((std::process::id() as u64) << 32);
     let mut player = Player::new(seed);
     player.set_single(single);
     player.set_features(features);
