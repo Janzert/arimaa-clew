@@ -99,6 +99,12 @@ impl Engine {
         self.player.cfg.turns_slope = slope;
     }
 
+    /// Sample setups from the search's visits at this temperature; 0
+    /// plays the most visited.
+    fn set_setup_temp(&mut self, temp: f64) {
+        self.player.setup_temp = temp;
+    }
+
     /// AEI's `setposition`: side `g` or `s` and a short board (`[...]`).
     fn set_position(&mut self, side: &str, board: &str) -> PyResult<()> {
         self.player.set_position(side, board).map_err(err)

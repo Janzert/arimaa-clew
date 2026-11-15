@@ -9,10 +9,15 @@ KB a playout, so the default 2M is ~1 GB), ``setup_visits``, ``batch``
 (positions per network call, with virtual loss; 32 by default),
 ``turns_slope`` (the turns-left utility: what the search adds to a won
 position's value for each turn sooner the game should end, so a won game is
-finished and not sat on; 0.01 by default, 0 for off), and the
+finished and not sat on; 0.01 by default, 0 for off), ``setup_temp`` (sample
+each setup decision from the search's visits at this temperature, from a
+random seed, so play tests at fixed visits don't repeat one game; 0, the
+default, plays the most visited), and the
 standard time-control options, which set each turn's time: with visits a
-cap, with visits 0 the budget. With visits 0 and no time control, a turn
-gets ``FALLBACK_VISITS`` a decision. Searches stop at their own deadline;
+cap, with visits 0 the budget, except in a setup, which always searches
+``setup_visits`` (AEI gives only the move time, but a setup gets more).
+With visits 0 and no time control, a turn gets ``FALLBACK_VISITS`` a
+decision. Searches stop at their own deadline;
 ``stop`` and pondering are accepted and ignored.
 
 Run as a program it answers ``aei`` at once and only then imports PyTorch and
@@ -21,6 +26,7 @@ controllers allow only a few seconds for ``aeiok`` but more for ``readyok``.
 """
 
 import argparse
+import os
 import sys
 
 from . import Engine
@@ -48,7 +54,7 @@ class Aei:
         self.net_path = net
         self.device = device
         self.net = None
-        self.engine = Engine()
+        self.engine = Engine(seed=int.from_bytes(os.urandom(8), "little"))
         self.flops_per_eval = 0
         if not lazy:
             self.load()
@@ -150,6 +156,8 @@ class Aei:
                         self.setup_visits = int(value)
                     elif name == "batch":
                         self.batch = int(value)
+                    elif name == "setup_temp":
+                        self.engine.set_setup_temp(float(value))
                     elif name == "turns_slope":
                         self.engine.set_turns_slope(float(value))
                     elif name in TIME_OPTIONS:

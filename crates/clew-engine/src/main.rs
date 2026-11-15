@@ -10,7 +10,10 @@
 //! options and time handling are those of Python's `clew.aei`: `visits`
 //! (playouts a decision; 0 searches by time alone), `max_visits`,
 //! `setup_visits`, `batch`, `turns_slope` (the turns-left utility's size,
-//! 0 for off), and the standard time controls.
+//! 0 for off), `setup_temp` (sample setups from the search's visits at
+//! this temperature, from a seed that differs each run; 0, the default,
+//! plays the most visited), and the standard time controls
+//! (a setup always searches `setup_visits`, whatever the time).
 //!
 //! With `visits` 0 and no time control, `go` analyses (this engine only,
 //! not Python's): it searches the position until `stop` (or `max_visits`
@@ -327,6 +330,10 @@ impl Aei {
                     "max_visits" => self.max_visits = int()?,
                     "setup_visits" => self.setup_visits = int()?,
                     "batch" => self.batch = int()?,
+                    "setup_temp" => {
+                        self.player.setup_temp =
+                            value.parse().map_err(|_| format!("{name}: not a number: {value}"))?;
+                    }
                     "turns_slope" => {
                         self.player.cfg.turns_slope =
                             value.parse().map_err(|_| format!("{name}: not a number: {value}"))?;
@@ -409,7 +416,12 @@ fn say_value(value: f32) {
 fn run_aei(a: &Args) -> Result<(), String> {
     let (net, path) = load(a)?;
     let (single, features) = net::input_mode(net.in_planes())?;
-    let mut player = Player::new(1);
+    // The seed only matters to sampled setups (`setup_temp`).
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64)
+        ^ ((std::process::id() as u64) << 32);
+    let mut player = Player::new(seed);
     player.set_single(single);
     player.set_features(features);
     let (tx, rx) = channel();

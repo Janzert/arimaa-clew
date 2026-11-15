@@ -59,6 +59,10 @@ pub struct Player {
     tree: Tree,
     pub cfg: SearchConfig,
     rng: Rng,
+    /// Setups sampled from the search's visits at this temperature (as
+    /// the arena does), to vary otherwise identical games in play tests;
+    /// 0 plays the most visited.
+    pub setup_temp: f64,
     /// Search single steps (for nets trained that way, experiment E3).
     single: bool,
     /// Give the net the rules-derived features (experiment E10).
@@ -80,6 +84,7 @@ impl Player {
             tree: Tree::new(),
             cfg: SearchConfig { turns_slope: TURNS_SLOPE, ..SearchConfig::default() },
             rng: Rng::new(seed),
+            setup_temp: 0.0,
             single: false,
             features: false,
             input: Vec::new(),
@@ -171,7 +176,7 @@ impl Player {
     /// Searches the whole turn (or setup) one decision at a time: `visits`
     /// playouts a decision (`setup_visits` for setup decisions when not 0),
     /// stopping each decision at its share of `seconds` when that's above
-    /// 0. Up to `batch` positions go to the network at once (virtual loss).
+    /// 0 (not a setup decision when `setup_visits` is set). Up to `batch` positions go to the network at once (virtual loss).
     pub fn search_turn(
         &mut self,
         net: &mut (impl Evaluator + ?Sized),
@@ -226,7 +231,10 @@ impl Player {
                 Phase::Setup { placed } => (16 - placed % 16) as f64,
                 Phase::Move => (state.steps_left as f64 * 0.8).max(1.0),
             };
-            let deadline = if seconds > 0.0 {
+            // A setup searches `setup_visits` whatever the time: AEI's time
+            // options give only the move time, but a setup gets more (a
+            // minute on arimaa.com, the setup minimum in matches).
+            let deadline = if seconds > 0.0 && !(state.is_setup() && setup_visits > 0) {
                 let elapsed = t0.elapsed().as_secs_f64();
                 Some(elapsed + (seconds - elapsed).max(0.0) / left_decisions)
             } else {
@@ -260,6 +268,9 @@ impl Player {
             let best = if root.terminal == Some(-1.0) {
                 // A proven loss: hold out longest.
                 self.tree.best_edge(self.tree.root).unwrap()
+            } else if state.is_setup() && self.setup_temp > 0.0 {
+                let w: Vec<f64> = root.edges.iter().map(|e| (e.n as f64).powf(1.0 / self.setup_temp)).collect();
+                self.rng.weighted(&w)
             } else {
                 (0..root.edges.len()).max_by_key(|&j| (root.edges[j].n, -(j as i64))).unwrap()
             };
