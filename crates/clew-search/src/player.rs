@@ -257,7 +257,12 @@ impl Player {
             if first_q.is_none() {
                 first_q = Some(root.q);
             }
-            let best = (0..root.edges.len()).max_by_key(|&j| (root.edges[j].n, -(j as i64))).unwrap();
+            let best = if root.terminal == Some(-1.0) {
+                // A proven loss: hold out longest.
+                self.tree.best_edge(self.tree.root).unwrap()
+            } else {
+                (0..root.edges.len()).max_by_key(|&j| (root.edges[j].n, -(j as i64))).unwrap()
+            };
             let action = root.edges[best].action;
             state = state.play(action, &reps).ok_or("search chose an illegal action")?;
             actions.push(action);
@@ -328,7 +333,7 @@ impl Player {
             let r = self.search_turn(net, setup_visits.max(1), 0.0, setup_visits.max(1), batch)?;
             report(&Analysis {
                 value: r.value,
-                proven: false,
+                proven: None,
                 turns: 0.0,
                 playouts: r.playouts,
                 evals: r.evals,
@@ -397,9 +402,8 @@ impl Player {
                 total += playouts as u64;
                 evals += evaluated as u64;
             }
-            let root = self.tree.root_node();
-            let best = most_visited(&root.edges).ok_or("no legal action")?;
-            let action = root.edges[best].action;
+            let best = self.tree.best_edge(self.tree.root).ok_or("no legal action")?;
+            let action = self.tree.root_node().edges[best].action;
             state = state.play(action, &reps).ok_or("search chose an illegal action")?;
             actions.push(action);
         }
@@ -434,7 +438,7 @@ impl Player {
         let mut seen = HashSet::new();
         while steps < MAX_PV_STEPS && seen.insert(id) {
             let node = &self.tree.nodes[id as usize];
-            let Some(best) = most_visited(&node.edges) else { break };
+            let Some(best) = self.tree.best_edge(id) else { break };
             let edge = &node.edges[best];
             // A proven win's edge may have no visits of its own.
             if edge.n == 0 && node.terminal.is_none() {
@@ -460,7 +464,7 @@ impl Player {
         }
         Analysis {
             value: root.q,
-            proven: root.terminal == Some(1.0),
+            proven: root.terminal.map(|v| v > 0.0),
             turns: root.turns,
             playouts,
             evals,
@@ -470,14 +474,6 @@ impl Player {
             seldepth: self.tree.depth_max,
         }
     }
-}
-
-/// The edge with the most visits, the higher prior on a tie.
-fn most_visited(edges: &[crate::mcts::Edge]) -> Option<usize> {
-    (0..edges.len()).max_by(|&a, &b| {
-        let (x, y) = (&edges[a], &edges[b]);
-        x.n.cmp(&y.n).then(x.prior.total_cmp(&y.prior)).then(b.cmp(&a))
-    })
 }
 
 /// Playouts a decision gets when a turn is finished in a hurry: after
@@ -501,10 +497,11 @@ pub enum Control {
 pub struct Analysis {
     /// The root's value from the mover's view.
     pub value: f32,
-    /// The root is a proven win for the mover.
-    pub proven: bool,
+    /// A proven result for the mover: `Some(true)` a win, `Some(false)` a
+    /// loss.
+    pub proven: Option<bool>,
     /// The root's turns left in the game (each side's turn counts one;
-    /// a proven win's count is exact).
+    /// a proven result's count is exact).
     pub turns: f32,
     pub playouts: u64,
     pub evals: u64,

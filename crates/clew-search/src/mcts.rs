@@ -40,7 +40,8 @@ pub struct SearchConfig {
     /// completed-Q rule below it, and the completed-Q policy target.
     pub gumbel: bool,
     pub gumbel_m: usize,
-    /// Prove immediate wins at expansion (exact lookahead from the rules).
+    /// Prove immediate wins at expansion (exact lookahead from the rules),
+    /// and propagate proven wins and losses up the tree (MCTS-solver).
     pub prove_wins: bool,
     pub c_visit: f32,
     pub c_scale: f32,
@@ -152,7 +153,7 @@ pub struct Tree {
     pub forced: bool,
     /// The root's Gumbel state, in Gumbel mode.
     gumbel: Option<GumbelRoot>,
-    /// Don't prove wins at expansion (for the plain-AlphaZero baseline).
+    /// Don't prove wins or losses (for the plain-AlphaZero baseline).
     pub no_proofs: bool,
     /// Leaves gathered for one batched evaluation, with their paths.
     batch: Vec<(u32, Vec<(u32, usize)>)>,
@@ -422,9 +423,14 @@ impl Tree {
         let reduction = if is_root { cfg.root_fpu_reduction } else { cfg.fpu_reduction };
         let fpu = node.q - reduction * visited_policy.sqrt();
         let sooner = cfg.turns_slope > 0.0 && self.turns_known;
+        // Edges proven lost need no more playouts while another is open.
+        let open = node.edges.iter().any(|e| !self.edge_lost(e));
         let mut best = 0;
         let mut best_score = f32::NEG_INFINITY;
         for (i, e) in node.edges.iter().enumerate() {
+            if open && self.edge_lost(e) {
+                continue;
+            }
             let q = if e.n == 0 || e.child == NONE {
                 fpu
             } else if !self.nodes[e.child as usize].evaluated {
@@ -576,7 +582,9 @@ impl Tree {
     /// over the root's legal actions.
     pub fn gumbel_policy_target(&self, cfg: &SearchConfig) -> Vec<(u16, f32)> {
         let root = self.root_node();
-        if root.terminal.is_some() {
+        // A proven win keeps only its winning edge; a proven loss's target
+        // is the search's as usual.
+        if root.terminal == Some(1.0) {
             return root.edges.iter().take(1).map(|e| (e.action.index() as u16, 1.0)).collect();
         }
         let logits = self.improved_logits(self.root, cfg);
@@ -597,9 +605,38 @@ impl Tree {
         self.nodes[e.child as usize].turns + if e.flips { 1.0 } else { 0.0 }
     }
 
+    /// The edge leads to a proven win for the side choosing it.
+    fn edge_won(&self, e: &Edge) -> bool {
+        e.child != NONE && self.nodes[e.child as usize].terminal.is_some() && self.child_q(e) >= 1.0
+    }
+
+    /// The edge leads to a proven loss for the side choosing it.
+    fn edge_lost(&self, e: &Edge) -> bool {
+        e.child != NONE && self.nodes[e.child as usize].terminal.is_some() && self.child_q(e) <= -1.0
+    }
+
+    /// The edge to take at node `id`: the most visited (the higher prior on
+    /// a tie, then the first), or, at a proven loss, the one that holds
+    /// out longest.
+    pub fn best_edge(&self, id: u32) -> Option<usize> {
+        let node = &self.nodes[id as usize];
+        let lost = node.terminal == Some(-1.0) && node.state.terminal_value().is_none();
+        (0..node.edges.len()).max_by(|&a, &b| {
+            let (x, y) = (&node.edges[a], &node.edges[b]);
+            let longer = if lost {
+                let turns = |e: &Edge| if e.child == NONE { 0.0 } else { self.edge_turns(e) };
+                turns(x).total_cmp(&turns(y))
+            } else {
+                std::cmp::Ordering::Equal
+            };
+            longer.then(x.n.cmp(&y.n)).then(x.prior.total_cmp(&y.prior)).then(b.cmp(&a))
+        })
+    }
+
     /// Recomputes N and Q along the current path, leaf first, and gives
     /// each node on it the playout's turns left. A node with a child proven
-    /// won for it becomes proven won too.
+    /// won for it becomes proven won too, and one whose every child is
+    /// proven lost for it becomes proven lost, as far off as the longest.
     fn backup(&mut self) {
         let depth = self.path.len();
         self.depth_playouts += 1;
@@ -620,15 +657,19 @@ impl Tree {
                 left += 1.0;
             }
             if node.terminal.is_none() && !self.no_proofs {
-                let won = node.edges.iter().position(|e| {
-                    e.child != NONE && {
-                        let c = &self.nodes[e.child as usize];
-                        c.terminal.is_some() && (if e.flips { -c.q } else { c.q }) >= 1.0
-                    }
-                });
-                if let Some(w) = won {
+                if let Some(w) = node.edges.iter().position(|e| self.edge_won(e)) {
                     let turns = self.edge_turns(&node.edges[w]);
                     prove_win(&mut self.nodes[id as usize], w, turns);
+                    left = turns;
+                    continue;
+                }
+                if !node.edges.is_empty() && node.edges.iter().all(|e| self.edge_lost(e)) {
+                    let turns = node.edges.iter().map(|e| self.edge_turns(e)).fold(0.0, f32::max);
+                    let node = &mut self.nodes[id as usize];
+                    node.terminal = Some(-1.0);
+                    node.u = -1.0;
+                    node.q = -1.0;
+                    node.turns = turns;
                     left = turns;
                     continue;
                 }
@@ -731,7 +772,9 @@ impl Tree {
     /// target pruning), as (action index, visits).
     pub fn policy_target(&self, cfg: &SearchConfig) -> Vec<(u16, f32)> {
         let root = self.root_node();
-        if root.terminal.is_some() {
+        // A proven win keeps only its winning edge; a proven loss's target
+        // is the search's as usual.
+        if root.terminal == Some(1.0) {
             return root.edges.iter().take(1).map(|e| (e.action.index() as u16, 1.0)).collect();
         }
         let total: u32 = root.edges.iter().map(|e| e.n).sum();
@@ -948,6 +991,87 @@ mod tests {
         let target = tree.gumbel_policy_target(&cfg);
         let sum: f32 = target.iter().map(|t| t.1).sum();
         assert!((sum - 1.0).abs() < 1e-4);
+    }
+
+    /// Searches gold to move on `ranks` (rank 8 first) with a uniform
+    /// policy and zero values until the root is proven or `max` playouts.
+    fn prove_blind(ranks: [&str; 8], max: u32) -> (Tree, u32) {
+        use clew_core::convert::from_position;
+        use howdah_arimaa::{Color, Position};
+        let pos = Position::from_short_string(Color::Gold, &format!("[{}]", ranks.concat())).unwrap();
+        let game = Game::from_state(State::at_turn_start(from_position(&pos), Color::Gold), 0);
+        let cfg = SearchConfig::default();
+        let mut tree = Tree::new();
+        tree.set_root(game.state, &game.reps, cfg.max_nodes);
+        let logits = vec![0.0; NUM_ACTIONS];
+        let mut rng = Rng::new(5);
+        let mut prepared = false;
+        let mut done = 0;
+        while done < max && !(prepared && tree.root_node().terminal.is_some()) {
+            if let Playout::Evaluate(_) = tree.playout(&game.reps, &cfg) {
+                tree.expand(&game.reps, &logits, 0.0);
+            }
+            if !prepared && tree.root_node().evaluated {
+                tree.prepare_root(&cfg, false, &mut rng);
+                prepared = true;
+            }
+            done += 1;
+        }
+        (tree, done)
+    }
+
+    /// Silver's rabbit on a2 reaches a1 next turn whatever gold's rabbit
+    /// on h1 does: every gold continuation is proven lost, so the root is.
+    #[test]
+    fn proves_a_loss_next_turn() {
+        let ranks =
+            ["        ", "        ", "        ", "        ", "        ", "        ", "r       ", "       R"];
+        let (tree, done) = prove_blind(ranks, 50_000);
+        let root = tree.root_node();
+        assert_eq!(root.terminal, Some(-1.0), "not proven after {done} playouts, q {}", root.q);
+        assert_eq!(root.q, -1.0);
+        // Gold's turn and silver's: two turns left.
+        assert_eq!(root.turns, 2.0);
+        // Every first step is kept, and one is still chosen.
+        assert!(root.edges.len() > 1);
+        assert!(tree.best_edge(tree.root).is_some());
+    }
+
+    /// Gold's rabbit on a3 walks to a7 this turn, and silver's rabbit on
+    /// h7 can't stop it reaching a8 the turn after: a win in gold's second
+    /// turn, which needs every silver reply proven lost.
+    #[test]
+    fn proves_a_win_in_two_turns() {
+        let ranks =
+            ["        ", "       r", "        ", "        ", "        ", "R       ", "        ", "        "];
+        let (tree, done) = prove_blind(ranks, 50_000);
+        let root = tree.root_node();
+        assert_eq!(root.terminal, Some(1.0), "not proven after {done} playouts, q {}", root.q);
+        // Gold, silver, gold.
+        assert_eq!(root.turns, 3.0);
+        assert_eq!(root.edges[0].action, Action::Step { from: 16, dir: clew_core::Dir::N });
+    }
+
+    /// Without proofs neither result is claimed.
+    #[test]
+    fn no_proofs_claims_no_loss() {
+        use clew_core::convert::from_position;
+        use howdah_arimaa::{Color, Position};
+        let ranks =
+            ["        ", "        ", "        ", "        ", "        ", "        ", "r       ", "       R"];
+        let pos = Position::from_short_string(Color::Gold, &format!("[{}]", ranks.concat())).unwrap();
+        let game = Game::from_state(State::at_turn_start(from_position(&pos), Color::Gold), 0);
+        let cfg = SearchConfig::default();
+        let mut tree = Tree::new();
+        tree.no_proofs = true;
+        tree.set_root(game.state, &game.reps, cfg.max_nodes);
+        let logits = vec![0.0; NUM_ACTIONS];
+        for _ in 0..5000 {
+            if let Playout::Evaluate(_) = tree.playout(&game.reps, &cfg) {
+                tree.expand(&game.reps, &logits, 0.0);
+            }
+        }
+        assert_eq!(tree.root_node().terminal, None);
     }
 
     /// A search with a uniform policy and zero values must still find a

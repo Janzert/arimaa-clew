@@ -23,8 +23,9 @@
 //! Scores: `info winrate` is the mover's chance of winning, (value + 1) / 2,
 //! and `info score` the same chance in centi-rabbits, 300 ln(p / (1 − p))
 //! (Howdah's eval bar's scale, where a rabbit up is about 58%), with p kept
-//! within 0.1% and 99.9%. A proven win also sends `info proven win N`, N
-//! being the mover's turns to it counting this one. Commands are read
+//! within 0.1% and 99.9%. A proven result also sends `info proven win N`
+//! (N the mover's turns to it counting this one) or `info proven loss N`
+//! (N the opponent's turns to it). Commands are read
 //! on their own thread, so `isready` is answered during a search; others
 //! wait for it to end.
 //!
@@ -359,11 +360,14 @@ impl Aei {
 /// side, as AEI's PVs do.
 fn report(a: &Analysis, side: &str) {
     say_value(a.value);
-    if a.proven {
-        // Each side's turn counts one in `turns`; the mover's own turns,
-        // this one first, are every other one.
-        let turns = (a.turns.round().max(1.0) as u32).div_ceil(2);
-        say(&format!("info proven win {turns}"));
+    // Each side's turn counts one in `turns`. A win's count is the
+    // mover's own turns, this one first, every other one; a loss's is the
+    // opponent's, every other one after this.
+    let turns = a.turns.round().max(1.0) as u32;
+    match a.proven {
+        Some(true) => say(&format!("info proven win {}", turns.div_ceil(2))),
+        Some(false) => say(&format!("info proven loss {}", (turns / 2).max(1))),
+        None => {}
     }
     say(&format!("info depth {}", a.depth));
     say(&format!("info seldepth {}", a.seldepth));

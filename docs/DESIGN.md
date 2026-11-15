@@ -75,8 +75,15 @@ history.
 - Full searches: Dirichlet noise (total α 10 over the legal actions, 25%),
   root policy temperature 1.1, forced playouts (k = 2) and policy target
   pruning.
-- Proven wins: an action that ends the turn in a win makes its node a
-  proven win, and a parent with a proven-won child becomes one.
+- Proven results (MCTS-solver): an action that ends the turn in a win
+  makes its node a proven win, and a parent with a proven-won child
+  becomes one. A node whose every action leads to a proven loss for it
+  becomes a proven loss, as many turns off as the longest; the search
+  sends no more playouts down a proven-lost edge while another is open,
+  and play and the PV take the longest-lasting action at a proven loss.
+  A proven-lost root's policy target is its visits as usual. This is
+  search over legal actions only: no goal detection or other
+  Arimaa-specific proof code, which would go beyond strict zero.
 - Turns left, in play only (the engine, not self-play): once a game is
   decided every action's value is near ±1, so nothing told the search to
   finish, and Clew would step once and pass for a hundred turns against

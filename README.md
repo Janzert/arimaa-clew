@@ -32,7 +32,7 @@ transcript of the Claude Code session that planned Clew and started it.
 - **`crates/clew-search`**: Monte-Carlo *graph* search (KataGo's
   formulation: the many step orders of a turn share nodes), with FPU
   reduction, root noise and temperature, forced playouts and policy
-  target pruning, and proven wins from the rules. Self-play runs many
+  target pruning, and proven wins and losses (MCTS-solver). Self-play runs many
   games at once with their leaves batched for one network call, playout
   cap randomization, and a turn cap. Its records carry auxiliary targets
   read off each game: short-term values, turns left, the opponent's next
