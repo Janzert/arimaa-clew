@@ -15,7 +15,8 @@
 //! With `visits` 0 and no time control, `go` analyses (this engine only,
 //! not Python's): it searches the position until `stop` (or `max_visits`
 //! playouts, or a proven result), sends `info` lines with the score, the
-//! playouts as `nodes`, `time`, the PV's steps as `depth` and the PV
+//! playouts as `nodes`, `time`, the playouts' average depth in steps as
+//! `depth` and the deepest as `seldepth` (as Lc0 reports them), and the PV
 //! (later turns after `g`/`s`) twice a second, and answers `stop` with
 //! the PV's first turn. `stop` during play moves now.
 //!
@@ -364,7 +365,8 @@ fn report(a: &Analysis, side: &str) {
         let turns = (a.turns.round().max(1.0) as u32).div_ceil(2);
         say(&format!("info proven win {turns}"));
     }
-    say(&format!("info depth {}", a.pv_steps));
+    say(&format!("info depth {}", a.depth));
+    say(&format!("info seldepth {}", a.seldepth));
     say(&format!("info nodes {}", a.playouts));
     say(&format!("info time {:.3}", a.seconds));
     let mut pv = String::new();

@@ -334,7 +334,8 @@ impl Player {
                 evals: r.evals,
                 seconds: t0.elapsed().as_secs_f64(),
                 pv: vec![r.notation.clone()],
-                pv_steps: 0,
+                depth: 0,
+                seldepth: 0,
             });
             return Ok(r);
         }
@@ -465,7 +466,8 @@ impl Player {
             evals,
             seconds: t0.elapsed().as_secs_f64(),
             pv,
-            pv_steps: steps,
+            depth: (self.tree.depth_sum / self.tree.depth_playouts.max(1)) as usize,
+            seldepth: self.tree.depth_max,
         }
     }
 }
@@ -509,8 +511,11 @@ pub struct Analysis {
     pub seconds: f64,
     /// The principal variation, a turn each in notation.
     pub pv: Vec<String>,
-    /// Steps in the PV, its tree depth.
-    pub pv_steps: usize,
+    /// The playouts' average depth in steps from the root, rounded down
+    /// (Lc0's `depth`).
+    pub depth: usize,
+    /// The deepest playout's depth in steps (Lc0's `seldepth`).
+    pub seldepth: usize,
 }
 
 #[cfg(test)]
@@ -572,7 +577,8 @@ mod tests {
         assert!(reports.windows(2).all(|w| w[0].playouts <= w[1].playouts));
         let last = reports.last().unwrap();
         assert_eq!(last.playouts, r.playouts);
-        assert!(last.pv_steps > 0);
+        assert!(last.depth > 0 && last.seldepth >= last.depth);
+        assert!(reports.windows(2).all(|w| w[0].seldepth <= w[1].seldepth));
         assert_eq!(last.pv[0], r.notation);
         // Gold's turn ends with four steps or a pass; either way it's legal.
         p.make_move(&r.notation).unwrap();

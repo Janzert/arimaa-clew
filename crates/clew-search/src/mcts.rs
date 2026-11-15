@@ -158,6 +158,11 @@ pub struct Tree {
     batch: Vec<(u32, Vec<(u32, usize)>)>,
     /// The network gives turns left, so the turns-left utility can apply.
     pub turns_known: bool,
+    /// Playouts backed up since the root was set, the sum of their
+    /// depths (in steps from the root) and the deepest.
+    pub depth_playouts: u64,
+    pub depth_sum: u64,
+    pub depth_max: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -218,6 +223,9 @@ impl Tree {
     /// to the nodes the root reaches when it has grown past `max_nodes`.
     pub fn set_root(&mut self, state: State, reps: &impl Repetitions, max_nodes: usize) {
         self.gumbel = None;
+        self.depth_playouts = 0;
+        self.depth_sum = 0;
+        self.depth_max = 0;
         self.root = self.node_for(state);
         // The node may come from a transposition with a different history,
         // and the game's history has grown since it was expanded: drop
@@ -593,6 +601,10 @@ impl Tree {
     /// each node on it the playout's turns left. A node with a child proven
     /// won for it becomes proven won too.
     fn backup(&mut self) {
+        let depth = self.path.len();
+        self.depth_playouts += 1;
+        self.depth_sum += depth as u64;
+        self.depth_max = self.depth_max.max(depth);
         // Turns left where the playout ended: a new leaf's estimate, 0 at
         // a terminal, or what a child that needed no more visits has.
         let mut left = self.path.last().map_or(0.0, |&(id, e)| {
