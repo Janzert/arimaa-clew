@@ -291,7 +291,8 @@ impl Aei {
         Ok(())
     }
 
-    fn command(&mut self, cmd: &str, args: &[&str]) -> Result<bool, String> {
+    /// Runs one command line, split into `cmd` and `args`.
+    fn command(&mut self, line: &str, cmd: &str, args: &[&str]) -> Result<bool, String> {
         match cmd {
             "aei" => {
                 say("protocol-version 1");
@@ -305,7 +306,9 @@ impl Aei {
             "newgame" => self.player.new_game(),
             "setposition" => {
                 let side = args.first().ok_or("setposition needs a side")?;
-                self.player.set_position(side, &args[1..].join(" "))?;
+                // The board as sent: its spaces are empty squares.
+                let board = line.find('[').map_or("", |i| line[i..].trim_end());
+                self.player.set_position(side, board)?;
             }
             "setoption" => {
                 let name = args.get(1).copied().unwrap_or("");
@@ -396,7 +399,7 @@ fn run_aei(a: &Args) -> Result<(), String> {
         let parts: Vec<&str> = line.split_whitespace().collect();
         let Some((&cmd, args)) = parts.split_first() else { continue };
         // Report and keep going; the controller decides.
-        match aei.command(cmd, args) {
+        match aei.command(&line, cmd, args) {
             Ok(true) => {}
             Ok(false) => break,
             Err(e) => say(&format!("log Error: {cmd}: {e}")),
