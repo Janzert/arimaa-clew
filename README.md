@@ -78,6 +78,10 @@ The standalone engine:
     target/release/clew bench --net NET.onnx            # the net's speed alone
     python -m clew.check_engine NET.pt NET.onnx         # the same as Python's?
 
+For analysis in a GUI, set the engine's `visits` option to 0: with no time
+control, `go` then searches until `stop`, reporting the score, playouts and
+principal variation as it goes. With a time control it searches by time.
+
 ## License
 
 MIT; see [LICENSE](LICENSE).

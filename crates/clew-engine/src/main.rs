@@ -12,6 +12,15 @@
 //! `setup_visits`, `batch`, `turns_slope` (the turns-left utility's size,
 //! 0 for off), and the standard time controls.
 //!
+//! With `visits` 0 and no time control, `go` analyses (this engine only,
+//! not Python's): it searches the position until `stop` (or `max_visits`
+//! playouts, or a proven result), sends `info` lines with the score, the
+//! playouts as `nodes`, `time`, the PV's steps as `depth` and the PV
+//! (later turns after `g`/`s`) twice a second, and answers `stop` with
+//! the PV's first turn. `stop` during play moves now. Commands are read
+//! on their own thread, so `isready` is answered during a search; others
+//! wait for it to end.
+//!
 //! `bench` times the network alone on random inputs at each batch size.
 //! `eval` reads N positions of float32 input planes (little endian) from
 //! stdin and writes their logits and then their values to stdout, for
@@ -19,20 +28,23 @@
 
 mod net;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::Instant;
 
 use clew_core::NUM_ACTIONS;
-use clew_search::player::Player;
+use clew_search::player::{Analysis, Control, Player};
 
 use net::Net;
 
 /// A decision's playouts when searching by time, at most (memory, not time).
 const MAX_VISITS: u32 = 2_000_000;
-const FALLBACK_VISITS: u32 = 800;
+/// Seconds between an analysis's reports, and before its first.
+const REPORT_EVERY: f64 = 0.5;
+const FIRST_REPORT: f64 = 0.1;
 
 const TIME_OPTIONS: &[&str] = &[
     "tcmove",
@@ -140,6 +152,52 @@ struct Aei {
     max_visits: u32,
     batch: u32,
     tc: HashMap<String, f64>,
+    input: Input,
+}
+
+/// Command lines, read on their own thread.
+struct Input {
+    lines: Receiver<String>,
+    /// Lines that came during a search, for after it.
+    queued: VecDeque<String>,
+    /// `quit` came during a search, or input ended.
+    quit: bool,
+}
+
+impl Input {
+    /// The next command, or None at the end.
+    fn next(&mut self) -> Option<String> {
+        match self.queued.pop_front() {
+            Some(line) => Some(line),
+            None if self.quit => None,
+            None => self.lines.recv().ok(),
+        }
+    }
+
+    /// Reads what came in during a search: true when it should stop.
+    fn poll(&mut self) -> bool {
+        let mut stop = false;
+        loop {
+            match self.lines.try_recv() {
+                Ok(line) => match line.split_whitespace().next() {
+                    Some("stop") => stop = true,
+                    Some("isready") => say("readyok"),
+                    Some("quit") => {
+                        self.quit = true;
+                        stop = true;
+                    }
+                    _ => self.queued.push_back(line),
+                },
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.quit = true;
+                    stop = true;
+                    break;
+                }
+            }
+        }
+        stop
+    }
 }
 
 impl Aei {
@@ -166,14 +224,63 @@ impl Aei {
 
     fn go(&mut self) -> Result<(), String> {
         let seconds = self.turn_seconds();
-        let mut visits = self.visits;
-        if visits == 0 {
-            visits = if seconds > 0.0 { self.max_visits } else { FALLBACK_VISITS };
+        if self.visits == 0 && seconds <= 0.0 {
+            return self.analyse();
         }
+        let visits = if self.visits == 0 { self.max_visits } else { self.visits };
         let t0 = Instant::now();
-        let r = self.player.search_turn(&mut *self.net, visits, seconds, self.setup_visits, self.batch)?;
+        let input = &mut self.input;
+        let mut stopped = false;
+        let r = self.player.search_turn_until(
+            &mut *self.net,
+            visits,
+            seconds,
+            self.setup_visits,
+            self.batch,
+            &mut || {
+                stopped = stopped || input.poll();
+                stopped
+            },
+        )?;
         let secs = t0.elapsed().as_secs_f64();
         say(&format!("info score {}", (r.value * 1000.0).round() as i64));
+        say(&format!(
+            "log playouts {}, value {:+.3}, {:.0} evals/s",
+            r.playouts,
+            r.value,
+            r.evals as f64 / secs.max(1e-9)
+        ));
+        say(&format!("bestmove {}", r.notation));
+        Ok(())
+    }
+
+    /// `go` with no time control and `visits` 0: search until `stop`.
+    fn analyse(&mut self) -> Result<(), String> {
+        let t0 = Instant::now();
+        let side = self.player.side_to_move();
+        let input = &mut self.input;
+        let mut next_report = FIRST_REPORT;
+        let mut stopped = false;
+        let r = self.player.analyse(
+            &mut *self.net,
+            self.max_visits,
+            self.setup_visits,
+            self.batch,
+            &mut || {
+                stopped = stopped || input.poll();
+                if stopped {
+                    return Control::Stop;
+                }
+                let t = t0.elapsed().as_secs_f64();
+                if t >= next_report {
+                    next_report = t + REPORT_EVERY;
+                    return Control::Report;
+                }
+                Control::Continue
+            },
+            &mut |a| report(a, side),
+        )?;
+        let secs = t0.elapsed().as_secs_f64();
         say(&format!(
             "log playouts {}, value {:+.3}, {:.0} evals/s",
             r.playouts,
@@ -238,12 +345,41 @@ impl Aei {
     }
 }
 
+/// An analysis's `info` lines. Turns after the first start with their
+/// side, as AEI's PVs do.
+fn report(a: &Analysis, side: &str) {
+    say(&format!("info score {}", (a.value * 1000.0).round() as i64));
+    say(&format!("info depth {}", a.pv_steps));
+    say(&format!("info nodes {}", a.playouts));
+    say(&format!("info time {:.3}", a.seconds));
+    let mut pv = String::new();
+    let sides = if side == "g" { ["g", "s"] } else { ["s", "g"] };
+    for (i, turn) in a.pv.iter().enumerate() {
+        if i > 0 {
+            pv.push_str(&format!(" {} ", sides[i % 2]));
+        }
+        pv.push_str(turn);
+    }
+    if !pv.is_empty() {
+        say(&format!("info pv {pv}"));
+    }
+}
+
 fn run_aei(a: &Args) -> Result<(), String> {
     let (net, path) = load(a)?;
     let (single, features) = net::input_mode(net.in_planes())?;
     let mut player = Player::new(1);
     player.set_single(single);
     player.set_features(features);
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
     let net_name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let mut aei = Aei {
         net,
@@ -254,9 +390,9 @@ fn run_aei(a: &Args) -> Result<(), String> {
         max_visits: a.max_visits,
         batch: 32,
         tc: HashMap::new(),
+        input: Input { lines: rx, queued: VecDeque::new(), quit: false },
     };
-    for line in std::io::stdin().lock().lines() {
-        let line = line.map_err(|e| e.to_string())?;
+    while let Some(line) = aei.input.next() {
         let parts: Vec<&str> = line.split_whitespace().collect();
         let Some((&cmd, args)) = parts.split_first() else { continue };
         // Report and keep going; the controller decides.

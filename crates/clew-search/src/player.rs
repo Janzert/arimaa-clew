@@ -6,7 +6,7 @@
 //! and repetition history. Both AEI front ends use it: Python's (with a
 //! PyTorch net) and the standalone engine's.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use clew_core::convert::{move_notation, state_from_game};
@@ -163,6 +163,11 @@ impl Player {
         if self.game.current_position().side_to_move() == Color::Gold { "g" } else { "s" }
     }
 
+    /// Whether the game is in its setup.
+    pub fn in_setup(&self) -> bool {
+        self.clew_state().0.is_setup()
+    }
+
     /// Searches the whole turn (or setup) one decision at a time: `visits`
     /// playouts a decision (`setup_visits` for setup decisions when not 0),
     /// stopping each decision at its share of `seconds` when that's above
@@ -175,19 +180,33 @@ impl Player {
         setup_visits: u32,
         batch: u32,
     ) -> Result<TurnResult, String> {
+        self.search_turn_until(net, visits, seconds, setup_visits, batch, &mut || false)
+    }
+
+    /// [`Player::search_turn`], asking `stop` between batches: once it
+    /// says to stop, the turn is finished with at most [`FINISH_VISITS`]
+    /// playouts a decision (AEI's `stop`, "move now").
+    pub fn search_turn_until(
+        &mut self,
+        net: &mut (impl Evaluator + ?Sized),
+        visits: u32,
+        seconds: f64,
+        setup_visits: u32,
+        batch: u32,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<TurnResult, String> {
         let (start, reps) = self.clew_state();
         let start = start.with_single(self.single);
         if start.is_terminal() {
             return Err("the game is over".into());
         }
-        let cfg = &self.cfg;
         let t0 = Instant::now();
         let mut state = start;
         let mut actions: Vec<Action> = Vec::new();
         let mut first_q = None;
         let mut total = 0u64;
         let mut evals = 0u64;
-        let size = self.input_planes() * 64;
+        let mut stopped = false;
         while state.side == start.side && !state.is_terminal() {
             let legal = state.legal_actions(&reps);
             if legal.is_empty() {
@@ -198,7 +217,10 @@ impl Player {
                 state = legal[0].1;
                 continue;
             }
-            let budget = if state.is_setup() && setup_visits > 0 { setup_visits } else { visits };
+            let mut budget = if state.is_setup() && setup_visits > 0 { setup_visits } else { visits };
+            if stopped {
+                budget = budget.min(FINISH_VISITS);
+            }
             // Spread what's left of the time over the decisions likely left.
             let left_decisions = match state.phase {
                 Phase::Setup { placed } => (16 - placed % 16) as f64,
@@ -210,47 +232,26 @@ impl Player {
             } else {
                 None
             };
-            self.tree.set_root(state, &reps, cfg.max_nodes);
+            self.tree.set_root(state, &reps, self.cfg.max_nodes);
             let mut done = 0u32;
             let mut prepared = false;
             loop {
                 if !prepared && self.tree.root_node().evaluated {
-                    self.tree.prepare_root(cfg, false, &mut self.rng);
+                    self.tree.prepare_root(&self.cfg, false, &mut self.rng);
                     prepared = true;
+                }
+                if !stopped && stop() {
+                    stopped = true;
+                    budget = budget.min(FINISH_VISITS);
                 }
                 if prepared && (done >= budget || deadline.is_some_and(|d| t0.elapsed().as_secs_f64() >= d)) {
                     break;
                 }
                 let want = if prepared { (budget - done).clamp(1, batch.max(1)) as usize } else { 1 };
-                let (leaves, finished) = self.tree.gather(&reps, cfg, want);
-                done += finished;
-                total += finished as u64;
-                if leaves.is_empty() {
-                    continue;
-                }
-                let k = leaves.len();
-                self.input.clear();
-                self.input.resize(k * size, 0.0);
-                for (j, &id) in leaves.iter().enumerate() {
-                    let mut s = self.tree.nodes[id as usize].state;
-                    s.features = self.features;
-                    let rep = !s.is_setup()
-                        && reps.count(repetition_key(&s.start, s.side))
-                            >= if s.turn == start.turn { 2 } else { 1 };
-                    encode(&s, rep, false, &mut self.input[j * size..(j + 1) * size]);
-                }
-                self.turns.clear();
-                net.evaluate(&self.input, k, size / 64, &mut self.logits, &mut self.values, &mut self.turns)?;
-                if self.logits.len() != k * NUM_ACTIONS
-                    || self.values.len() != k
-                    || !(self.turns.is_empty() || self.turns.len() == k)
-                {
-                    return Err("the network's outputs don't match the batch".into());
-                }
-                self.tree.expand_gathered(&reps, &self.logits, &self.values, &self.turns);
-                done += k as u32;
-                total += k as u64;
-                evals += k as u64;
+                let (playouts, evaluated) = self.round(net, &reps, start.turn, want)?;
+                done += playouts;
+                total += playouts as u64;
+                evals += evaluated as u64;
             }
             let root = self.tree.root_node();
             if first_q.is_none() {
@@ -267,5 +268,342 @@ impl Player {
             playouts: total,
             evals,
         })
+    }
+
+    /// One batch at the tree's root: gathers up to `want` playouts and
+    /// evaluates their leaves. Returns the playouts finished and the
+    /// positions evaluated.
+    fn round(
+        &mut self,
+        net: &mut (impl Evaluator + ?Sized),
+        reps: &HashMap<u64, u32>,
+        start_turn: u32,
+        want: usize,
+    ) -> Result<(u32, u32), String> {
+        let (leaves, finished) = self.tree.gather(reps, &self.cfg, want);
+        if leaves.is_empty() {
+            return Ok((finished, 0));
+        }
+        let size = self.input_planes() * 64;
+        let k = leaves.len();
+        self.input.clear();
+        self.input.resize(k * size, 0.0);
+        for (j, &id) in leaves.iter().enumerate() {
+            let mut s = self.tree.nodes[id as usize].state;
+            s.features = self.features;
+            let rep = !s.is_setup()
+                && reps.count(repetition_key(&s.start, s.side)) >= if s.turn == start_turn { 2 } else { 1 };
+            encode(&s, rep, false, &mut self.input[j * size..(j + 1) * size]);
+        }
+        self.turns.clear();
+        net.evaluate(&self.input, k, size / 64, &mut self.logits, &mut self.values, &mut self.turns)?;
+        if self.logits.len() != k * NUM_ACTIONS
+            || self.values.len() != k
+            || !(self.turns.is_empty() || self.turns.len() == k)
+        {
+            return Err("the network's outputs don't match the batch".into());
+        }
+        self.tree.expand_gathered(reps, &self.logits, &self.values, &self.turns);
+        Ok((finished + k as u32, k as u32))
+    }
+
+    /// Analysis: searches the position (not a decision at a time) until
+    /// `control` says to stop, `max_visits` playouts, or a proven result,
+    /// calling `report` with what the search knows whenever `control` asks
+    /// for it and once at the end. The turn to play is then the PV's first
+    /// turn, finished with a short search of each decision the analysis
+    /// left without [`FINISH_VISITS`] playouts. In a setup it's
+    /// [`Player::search_turn`] with `setup_visits`, reported at the end.
+    pub fn analyse(
+        &mut self,
+        net: &mut (impl Evaluator + ?Sized),
+        max_visits: u32,
+        setup_visits: u32,
+        batch: u32,
+        control: &mut dyn FnMut() -> Control,
+        report: &mut dyn FnMut(&Analysis),
+    ) -> Result<TurnResult, String> {
+        let t0 = Instant::now();
+        if self.in_setup() {
+            let r = self.search_turn(net, setup_visits.max(1), 0.0, setup_visits.max(1), batch)?;
+            report(&Analysis {
+                value: r.value,
+                proven: false,
+                playouts: r.playouts,
+                evals: r.evals,
+                seconds: t0.elapsed().as_secs_f64(),
+                pv: vec![r.notation.clone()],
+                pv_steps: 0,
+            });
+            return Ok(r);
+        }
+        let (start, reps) = self.clew_state();
+        let start = start.with_single(self.single);
+        if start.is_terminal() {
+            return Err("the game is over".into());
+        }
+        self.tree.set_root(start, &reps, self.cfg.max_nodes);
+        let mut total = 0u64;
+        let mut evals = 0u64;
+        let mut prepared = false;
+        loop {
+            if !prepared && self.tree.root_node().evaluated {
+                self.tree.prepare_root(&self.cfg, false, &mut self.rng);
+                prepared = true;
+            }
+            if prepared && (self.tree.root_node().terminal.is_some() || total >= max_visits as u64) {
+                break;
+            }
+            match control() {
+                Control::Stop if prepared => break,
+                Control::Report if prepared => report(&self.analysis(&start, &reps, total, evals, t0)),
+                _ => {}
+            }
+            let want =
+                if prepared { (max_visits as u64 - total).clamp(1, batch.max(1) as u64) as usize } else { 1 };
+            let (playouts, evaluated) = self.round(net, &reps, start.turn, want)?;
+            total += playouts as u64;
+            evals += evaluated as u64;
+        }
+        let a = self.analysis(&start, &reps, total, evals, t0);
+        // The turn: the PV's most visited actions, searched a little more
+        // where the analysis gave them too few playouts.
+        let mut state = start;
+        let mut actions = Vec::new();
+        while state.side == start.side && !state.is_terminal() {
+            let legal = state.legal_actions(&reps);
+            if legal.is_empty() {
+                return Err("no legal action".into());
+            }
+            if legal.len() == 1 {
+                actions.push(legal[0].0);
+                state = legal[0].1;
+                continue;
+            }
+            self.tree.set_root(state, &reps, self.cfg.max_nodes);
+            let mut done = 0;
+            loop {
+                let root = self.tree.root_node();
+                if root.evaluated
+                    && (root.terminal.is_some() || root.n >= FINISH_VISITS || done >= FINISH_VISITS)
+                {
+                    break;
+                }
+                let want = if root.evaluated { batch.clamp(1, FINISH_VISITS) as usize } else { 1 };
+                let (playouts, evaluated) = self.round(net, &reps, start.turn, want)?;
+                done += playouts;
+                total += playouts as u64;
+                evals += evaluated as u64;
+            }
+            let root = self.tree.root_node();
+            let best = most_visited(&root.edges).ok_or("no legal action")?;
+            let action = root.edges[best].action;
+            state = state.play(action, &reps).ok_or("search chose an illegal action")?;
+            actions.push(action);
+        }
+        let notation = move_notation(&start, &actions);
+        let mut a = Analysis { playouts: total, evals, seconds: t0.elapsed().as_secs_f64(), ..a };
+        // The PV starts with the turn played, even when the analysis's own
+        // line ended inside it.
+        if a.pv.first() != Some(&notation) {
+            a.pv = vec![notation.clone()];
+        }
+        report(&a);
+        Ok(TurnResult { notation, value: a.value, playouts: total, evals })
+    }
+
+    /// What the analysis knows: the root's value and its principal
+    /// variation, the most visited edge at each node from the root.
+    fn analysis(
+        &self,
+        start: &State,
+        reps: &HashMap<u64, u32>,
+        playouts: u64,
+        evals: u64,
+        t0: Instant,
+    ) -> Analysis {
+        let root = self.tree.root_node();
+        let mut pv = Vec::new();
+        let mut steps = 0;
+        let mut id = self.tree.root;
+        let mut state = *start;
+        let mut turn_start = state;
+        let mut actions = Vec::new();
+        let mut seen = HashSet::new();
+        while steps < MAX_PV_STEPS && seen.insert(id) {
+            let node = &self.tree.nodes[id as usize];
+            let Some(best) = most_visited(&node.edges) else { break };
+            let edge = &node.edges[best];
+            // A proven win's edge may have no visits of its own.
+            if edge.n == 0 && node.terminal.is_none() {
+                break;
+            }
+            let Some(next) = state.play(edge.action, reps) else { break };
+            actions.push(edge.action);
+            steps += 1;
+            if next.side != state.side {
+                pv.push(move_notation(&turn_start, &actions));
+                actions.clear();
+                turn_start = next;
+            }
+            state = next;
+            if edge.child == NONE || next.is_terminal() {
+                break;
+            }
+            id = edge.child;
+        }
+        // A turn the line ends inside is shown only when it's the first.
+        if pv.is_empty() && !actions.is_empty() {
+            pv.push(move_notation(&turn_start, &actions));
+        }
+        Analysis {
+            value: root.q,
+            proven: root.terminal == Some(1.0),
+            playouts,
+            evals,
+            seconds: t0.elapsed().as_secs_f64(),
+            pv,
+            pv_steps: steps,
+        }
+    }
+}
+
+/// The edge with the most visits, the higher prior on a tie.
+fn most_visited(edges: &[crate::mcts::Edge]) -> Option<usize> {
+    (0..edges.len()).max_by(|&a, &b| {
+        let (x, y) = (&edges[a], &edges[b]);
+        x.n.cmp(&y.n).then(x.prior.total_cmp(&y.prior)).then(b.cmp(&a))
+    })
+}
+
+/// Playouts a decision gets when a turn is finished in a hurry: after
+/// `stop` in play, and for the decisions an analysis left unsearched.
+pub const FINISH_VISITS: u32 = 32;
+
+/// The longest PV reported, in steps.
+const MAX_PV_STEPS: usize = 64;
+
+/// What an analysis caller wants next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control {
+    Continue,
+    /// Report the search so far, then continue.
+    Report,
+    Stop,
+}
+
+/// An analysis search's state.
+#[derive(Clone, Debug)]
+pub struct Analysis {
+    /// The root's value from the mover's view.
+    pub value: f32,
+    /// The root is a proven win for the mover.
+    pub proven: bool,
+    pub playouts: u64,
+    pub evals: u64,
+    pub seconds: f64,
+    /// The principal variation, a turn each in notation.
+    pub pv: Vec<String>,
+    /// Steps in the PV, its tree depth.
+    pub pv_steps: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A network that knows nothing: equal logits, even values.
+    struct Flat;
+
+    impl Evaluator for Flat {
+        fn evaluate(
+            &mut self,
+            _input: &[f32],
+            n: usize,
+            _planes: usize,
+            logits: &mut Vec<f32>,
+            values: &mut Vec<f32>,
+            _turns: &mut Vec<f32>,
+        ) -> Result<(), String> {
+            logits.clear();
+            logits.resize(n * NUM_ACTIONS, 0.0);
+            values.clear();
+            values.resize(n, 0.0);
+            Ok(())
+        }
+    }
+
+    fn opened() -> Player {
+        let mut p = Player::new(3);
+        p.make_move("Ra1 Rb1 Rc1 Rd1 Re1 Rf1 Rg1 Rh1 Ha2 Db2 Cc2 Md2 Ee2 Cf2 Dg2 Hh2").unwrap();
+        p.make_move("ra8 rb8 rc8 rd8 re8 rf8 rg8 rh8 ha7 db7 cc7 ed7 me7 cf7 dg7 hh7").unwrap();
+        p
+    }
+
+    #[test]
+    fn analysis_reports_until_stopped_and_plays_its_pv() {
+        let mut p = opened();
+        let mut rounds = 0;
+        let mut reports = Vec::new();
+        let r = p
+            .analyse(
+                &mut Flat,
+                u32::MAX,
+                64,
+                8,
+                &mut || {
+                    rounds += 1;
+                    match rounds {
+                        100 => Control::Stop,
+                        r if r % 20 == 0 => Control::Report,
+                        _ => Control::Continue,
+                    }
+                },
+                &mut |a| reports.push(a.clone()),
+            )
+            .unwrap();
+        // Four reports while searching and the last one.
+        assert_eq!(reports.len(), 5);
+        assert!(reports.windows(2).all(|w| w[0].playouts <= w[1].playouts));
+        let last = reports.last().unwrap();
+        assert_eq!(last.playouts, r.playouts);
+        assert!(last.pv_steps > 0);
+        assert_eq!(last.pv[0], r.notation);
+        // Gold's turn ends with four steps or a pass; either way it's legal.
+        p.make_move(&r.notation).unwrap();
+        // Later PV turns are the other side's and parse as such.
+        if let Some(second) = last.pv.get(1) {
+            let mut q = opened();
+            q.make_move(&last.pv[0]).unwrap();
+            q.make_move(second).unwrap();
+        }
+    }
+
+    #[test]
+    fn analysis_stops_at_max_visits() {
+        let mut p = opened();
+        let r = p.analyse(&mut Flat, 200, 64, 8, &mut || Control::Continue, &mut |_| {}).unwrap();
+        // The cap, a batch over at most, and then the turn's finishing.
+        assert!(r.playouts >= 200);
+        p.make_move(&r.notation).unwrap();
+    }
+
+    #[test]
+    fn analysis_in_setup_is_a_setup_search() {
+        let mut p = Player::new(3);
+        let mut pv = Vec::new();
+        let r =
+            p.analyse(&mut Flat, u32::MAX, 4, 8, &mut || Control::Stop, &mut |a| pv = a.pv.clone()).unwrap();
+        assert_eq!(pv, vec![r.notation.clone()]);
+        p.make_move(&r.notation).unwrap();
+    }
+
+    #[test]
+    fn stop_finishes_the_turn_quickly() {
+        let mut p = opened();
+        let r = p.search_turn_until(&mut Flat, 1_000_000, 0.0, 64, 8, &mut || true).unwrap();
+        // At most a batch past FINISH_VISITS a decision, four decisions.
+        assert!(r.playouts <= 4 * (FINISH_VISITS as u64 + 8), "{}", r.playouts);
+        p.make_move(&r.notation).unwrap();
     }
 }
