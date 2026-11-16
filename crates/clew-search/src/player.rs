@@ -61,14 +61,14 @@ pub struct Player {
     rng: Rng,
     /// Setups sampled from the search's visits at this temperature (as
     /// the arena does), to vary otherwise identical games in play tests;
-    /// 0 plays the most visited.
+    /// 0 plays the most visited. 0.3 by default.
     pub setup_temp: f64,
     /// Play searches a move's whole turn from one root ([`Player::analyse`]'s
     /// search, bounded by the turn's playouts and time) instead of a
     /// decision at a time. On by default.
     pub whole_turn: bool,
     /// The same for a setup: one search of `setup_visits` playouts for the
-    /// whole setup instead of that many a placement. Off by default.
+    /// whole setup instead of that many a placement. On by default.
     pub whole_setup: bool,
     /// Search single steps (for nets trained that way, experiment E3).
     single: bool,
@@ -91,9 +91,9 @@ impl Player {
             tree: Tree::new(),
             cfg: SearchConfig { turns_slope: TURNS_SLOPE, ..SearchConfig::default() },
             rng: Rng::new(seed),
-            setup_temp: 0.0,
+            setup_temp: 0.3,
             whole_turn: true,
-            whole_setup: false,
+            whole_setup: true,
             single: false,
             features: false,
             input: Vec::new(),
@@ -697,6 +697,7 @@ mod tests {
         // A setup searches setup_visits a placement, as before.
         let mut s = Player::new(3);
         s.whole_turn = true;
+        s.whole_setup = false;
         let r = s.search_turn(&mut Flat, 1_000_000, 0.0, 4, 8).unwrap();
         assert!(r.playouts < 16 * 16, "{}", r.playouts);
         s.make_move(&r.notation).unwrap();
@@ -705,9 +706,8 @@ mod tests {
     #[test]
     fn whole_setup_searches_the_setup_from_one_root() {
         let mut s = Player::new(3);
-        assert!(!s.whole_setup, "off by default");
-        s.whole_setup = true;
-        s.setup_temp = 0.3;
+        assert!(s.whole_setup, "on by default");
+        assert_eq!(s.setup_temp, 0.3, "sampled by default");
         let r = s.search_turn(&mut Flat, 1_000_000, 5.0, 1000, 8).unwrap();
         // The setup's playouts, then at most FINISH_VISITS (plus a batch)
         // for each of 15 placements with a choice.

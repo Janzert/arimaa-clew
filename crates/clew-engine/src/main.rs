@@ -11,11 +11,12 @@
 //! (playouts a turn, or a decision with `whole_turn` 0; 0 searches by
 //! time alone), `max_visits`, `setup_visits`, `batch`, `turns_slope` (the turns-left utility's size,
 //! 0 for off), `setup_temp` (sample setups from the search's visits at
-//! this temperature, from a seed that differs each run; 0, the default,
+//! this temperature, from a seed that differs each run; 0.3 by default, 0
 //! plays the most visited), `whole_turn` (1, the default, searches a
 //! move's whole turn from one root and plays the most visited path; 0 a
-//! decision at a time), `whole_setup` (the same for a setup, with
-//! `setup_visits` in all; 0, the default, that many a placement), and the
+//! decision at a time), `whole_setup` (1, the default, the same for a
+//! setup, with `setup_visits` in all, 65536 by default; 0 that many a
+//! placement), and the
 //! standard time controls
 //! (a setup always searches `setup_visits`, whatever the time).
 //!
@@ -97,7 +98,7 @@ fn parse_args() -> Result<Args, String> {
         backend: net::BACKENDS.first().copied().unwrap_or("").into(),
         threads: 0,
         visits: 1600,
-        setup_visits: 64,
+        setup_visits: 65536,
         max_visits: MAX_VISITS,
         batches: vec![1, 8, 32, 128],
         count: 0,

@@ -99,8 +99,8 @@ impl Engine {
         self.player.cfg.turns_slope = slope;
     }
 
-    /// Sample setups from the search's visits at this temperature; 0
-    /// plays the most visited.
+    /// Sample setups from the search's visits at this temperature (0.3 by
+    /// default); 0 plays the most visited.
     fn set_setup_temp(&mut self, temp: f64) {
         self.player.setup_temp = temp;
     }
@@ -112,7 +112,7 @@ impl Engine {
         self.player.whole_turn = on;
     }
 
-    /// The same for a setup (`setup_visits` for the whole setup; off by
+    /// The same for a setup (`setup_visits` for the whole setup; on by
     /// default).
     fn set_whole_setup(&mut self, on: bool) {
         self.player.whole_setup = on;
