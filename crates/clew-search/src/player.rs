@@ -207,8 +207,14 @@ impl Player {
     /// root instead, of `visits` playouts in all, stopping at `seconds`
     /// when that's above 0, or at `stop`; the turn played is its most
     /// visited path ([`Player::analyse`]). [`Player::whole_setup`] does the
-    /// same for a setup with `setup_visits` (when not 0) in all and no
-    /// time limit, and samples each placement at `setup_temp`.
+    /// same for a setup with `setup_visits` (when not 0) in all, also
+    /// stopping at `seconds`, and samples each placement at `setup_temp`.
+    /// A setup a placement at a time spreads `seconds` over the
+    /// placements left, as a move does over its steps. AEI's time options
+    /// give only the move time, and a setup often gets more (a minute on
+    /// arimaa.com, the setup minimum in matches), so this is on the safe
+    /// side: a slow machine plays a shallower setup instead of losing on
+    /// time.
     pub fn search_turn_until(
         &mut self,
         net: &mut (impl Evaluator + ?Sized),
@@ -222,7 +228,6 @@ impl Player {
         if if setup { self.whole_setup } else { self.whole_turn } {
             let by_setup_visits = setup && setup_visits > 0;
             let budget = if by_setup_visits { setup_visits } else { visits };
-            let seconds = if by_setup_visits { 0.0 } else { seconds };
             let t0 = Instant::now();
             let mut control = || {
                 if stop() || (seconds > 0.0 && t0.elapsed().as_secs_f64() >= seconds) {
@@ -264,10 +269,7 @@ impl Player {
                 Phase::Setup { placed } => (16 - placed % 16) as f64,
                 Phase::Move => (state.steps_left as f64 * 0.8).max(1.0),
             };
-            // A setup searches `setup_visits` whatever the time: AEI's time
-            // options give only the move time, but a setup gets more (a
-            // minute on arimaa.com, the setup minimum in matches).
-            let deadline = if seconds > 0.0 && !(state.is_setup() && setup_visits > 0) {
+            let deadline = if seconds > 0.0 {
                 let elapsed = t0.elapsed().as_secs_f64();
                 Some(elapsed + (seconds - elapsed).max(0.0) / left_decisions)
             } else {
@@ -594,6 +596,24 @@ mod tests {
         }
     }
 
+    /// [`Flat`], a millisecond a call: a slow machine.
+    struct Slow;
+
+    impl Evaluator for Slow {
+        fn evaluate(
+            &mut self,
+            input: &[f32],
+            n: usize,
+            planes: usize,
+            logits: &mut Vec<f32>,
+            values: &mut Vec<f32>,
+            turns: &mut Vec<f32>,
+        ) -> Result<(), String> {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            Flat.evaluate(input, n, planes, logits, values, turns)
+        }
+    }
+
     fn opened() -> Player {
         let mut p = Player::new(3);
         p.make_move("Ra1 Rb1 Rc1 Rd1 Re1 Rf1 Rg1 Rh1 Ha2 Db2 Cc2 Md2 Ee2 Cf2 Dg2 Hh2").unwrap();
@@ -728,5 +748,21 @@ mod tests {
         let r = s.search_turn(&mut Flat, 0, 0.0, 400, 8).unwrap();
         s.make_move(&r.notation).unwrap();
         assert!(!s.in_setup());
+    }
+
+    #[test]
+    fn setups_stop_at_the_time_limit() {
+        // A batch of 8 a millisecond: a million setup playouts would take
+        // minutes, but the setup stops at the move's 0.3 s.
+        for whole_setup in [true, false] {
+            let mut s = Player::new(3);
+            s.whole_setup = whole_setup;
+            let t0 = Instant::now();
+            let r = s.search_turn(&mut Slow, 1_000_000, 0.3, 1_000_000, 8).unwrap();
+            let secs = t0.elapsed().as_secs_f64();
+            assert!(secs < 1.5, "whole_setup {whole_setup}: {secs:.2} s");
+            assert!(r.playouts > 0);
+            s.make_move(&r.notation).unwrap();
+        }
     }
 }

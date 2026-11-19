@@ -8,17 +8,21 @@
 //!
 //! Without `--net` it loads `clew.onnx` next to the executable. The AEI
 //! options and time handling are those of Python's `clew.aei`: `visits`
-//! (playouts a turn, or a decision with `whole_turn` 0; 0 searches by
-//! time alone), `max_visits`, `setup_visits`, `batch`, `turns_slope` (the turns-left utility's size,
+//! (playouts a turn, or a decision with `whole_turn` 0, at most: the time
+//! control still stops it sooner; 0, the default here, searches by time
+//! alone), `max_visits`, `setup_visits`, `batch`, `turns_slope` (the turns-left utility's size,
 //! 0 for off), `setup_temp` (sample setups from the search's visits at
 //! this temperature, from a seed that differs each run; 0.3 by default, 0
 //! plays the most visited), `whole_turn` (1, the default, searches a
 //! move's whole turn from one root and plays the most visited path; 0 a
 //! decision at a time), `whole_setup` (1, the default, the same for a
-//! setup, with `setup_visits` in all, 65536 by default; 0 that many a
-//! placement), and the
-//! standard time controls
-//! (a setup always searches `setup_visits`, whatever the time).
+//! setup, with `setup_visits` in all, 16384 by default here; 0 that many a
+//! placement), `setup_minimum` (the least move time a setup gets, in
+//! seconds: 60 on arimaa.com, whose setups get at least a minute; AEI
+//! has no option for it, so 0, the plain move time, by default), and the
+//! standard time controls. A setup also stops at its move's time, so a
+//! slow machine plays a shallower setup instead of losing on time. Only the defaults of `visits` and `setup_visits`
+//! differ from Python's (1600 and 65536 there).
 //!
 //! With `visits` 0 and no time control, `go` analyses (this engine only,
 //! not Python's): it searches the position until `stop` (or `max_visits`
@@ -97,8 +101,8 @@ fn parse_args() -> Result<Args, String> {
         net: None,
         backend: net::BACKENDS.first().copied().unwrap_or("").into(),
         threads: 0,
-        visits: 1600,
-        setup_visits: 65536,
+        visits: 0,
+        setup_visits: 16384,
         max_visits: MAX_VISITS,
         batches: vec![1, 8, 32, 128],
         count: 0,
@@ -168,6 +172,8 @@ struct Aei {
     setup_visits: u32,
     max_visits: u32,
     batch: u32,
+    /// The least move time a setup gets, in seconds (`setup_minimum`).
+    setup_minimum: f64,
     tc: HashMap<String, f64>,
     input: Input,
 }
@@ -220,23 +226,13 @@ impl Input {
 impl Aei {
     /// Time for this turn from the time control, or 0 for none. A time
     /// control with no time a move (reserve only, such as 0s/40s) still
-    /// gets its share of the reserve.
+    /// gets its share of the reserve. A setup's move time is at least
+    /// `setup_minimum`, which a turn time limit doesn't cut short, as in
+    /// arimaa.com's rules; AEI has no option for it, so it's 0 (the
+    /// plain move time) unless the controller's config sets it.
     fn turn_seconds(&self) -> f64 {
-        let get = |k: &str| self.tc.get(k).copied();
-        let mv = get("tcmove").unwrap_or(0.0);
-        let side = self.player.side_to_move();
-        let reserve =
-            get(if side == "g" { "greserve" } else { "sreserve" }).or(get("tcreserve")).unwrap_or(0.0);
-        if mv <= 0.0 && reserve <= 0.0 {
-            return 0.0;
-        }
-        let used = get("moveused").unwrap_or(0.0);
-        let mut budget = mv * 0.85 + reserve * 0.05 - used;
-        let turntime = get("tcturntime").unwrap_or(0.0);
-        if turntime > 0.0 {
-            budget = budget.min(turntime * 0.85);
-        }
-        (budget - 0.3).max(0.1)
+        let setup = if self.player.in_setup() { self.setup_minimum } else { 0.0 };
+        turn_seconds(&self.tc, self.player.side_to_move(), setup)
     }
 
     fn go(&mut self) -> Result<(), String> {
@@ -336,6 +332,10 @@ impl Aei {
                     "max_visits" => self.max_visits = int()?,
                     "setup_visits" => self.setup_visits = int()?,
                     "batch" => self.batch = int()?,
+                    "setup_minimum" => {
+                        self.setup_minimum =
+                            value.parse().map_err(|_| format!("{name}: not a number: {value}"))?;
+                    }
                     "setup_temp" => {
                         self.player.setup_temp =
                             value.parse().map_err(|_| format!("{name}: not a number: {value}"))?;
@@ -369,6 +369,26 @@ impl Aei {
         }
         Ok(true)
     }
+}
+
+/// A turn's time from the time-control options `tc`, for `side` (`g` or
+/// `s`), with `setup_minimum` the least move time this turn gets (0
+/// unless it's a setup), or 0 with no time control.
+fn turn_seconds(tc: &HashMap<String, f64>, side: &str, setup_minimum: f64) -> f64 {
+    let get = |k: &str| tc.get(k).copied();
+    let mv = get("tcmove").unwrap_or(0.0);
+    let reserve = get(if side == "g" { "greserve" } else { "sreserve" }).or(get("tcreserve")).unwrap_or(0.0);
+    if mv <= 0.0 && reserve <= 0.0 {
+        return 0.0;
+    }
+    let mv = mv.max(setup_minimum);
+    let used = get("moveused").unwrap_or(0.0);
+    let mut budget = mv * 0.85 + reserve * 0.05 - used;
+    let turntime = get("tcturntime").unwrap_or(0.0);
+    if turntime > 0.0 {
+        budget = budget.min(turntime.max(setup_minimum) * 0.85);
+    }
+    (budget - 0.3).max(0.1)
 }
 
 /// An analysis's `info` lines. Turns after the first start with their
@@ -458,6 +478,7 @@ fn run_aei(a: &Args) -> Result<(), String> {
         setup_visits: a.setup_visits,
         max_visits: a.max_visits,
         batch: 32,
+        setup_minimum: 0.0,
         tc: HashMap::new(),
         input: Input { lines: rx, queued: VecDeque::new(), quit: false },
     };
@@ -560,5 +581,25 @@ mod tests {
         assert_eq!(centi_rabbits(win_rate(0.27)), 166);
         assert_eq!(centi_rabbits(win_rate(-0.27)), -166);
         assert_eq!((centi_rabbits(1.0), centi_rabbits(0.0)), (2072, -2072));
+    }
+
+    #[test]
+    fn setups_get_at_least_the_setup_minimum() {
+        let tc: HashMap<String, f64> = [("tcmove", 2.0), ("greserve", 30.0), ("tcturntime", 10.0)]
+            .map(|(k, v)| (k.to_string(), v))
+            .into();
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        // A move: 85% of the move time and 5% of the reserve, less 0.3 s.
+        assert!(close(turn_seconds(&tc, "g", 0.0), 1.7 + 1.5 - 0.3));
+        // A setup with a minute's minimum: the turn limit (10 s) doesn't
+        // cut it below the minute, though 85% of that minute caps it.
+        assert!(close(turn_seconds(&tc, "g", 60.0), 51.0 - 0.3));
+        let untimed_turns: HashMap<String, f64> =
+            [("tcmove", 2.0), ("greserve", 30.0)].map(|(k, v)| (k.to_string(), v)).into();
+        assert!(close(turn_seconds(&untimed_turns, "g", 60.0), 51.0 + 1.5 - 0.3));
+        // A minimum under the move time changes nothing.
+        assert!(close(turn_seconds(&tc, "g", 1.0), turn_seconds(&tc, "g", 0.0)));
+        // No time control stays none (analysis), minimum or not.
+        assert_eq!(turn_seconds(&HashMap::new(), "g", 60.0), 0.0);
     }
 }

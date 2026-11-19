@@ -143,6 +143,11 @@ impl Engine {
         self.player.side_to_move()
     }
 
+    /// Whether the next turn is a setup.
+    fn in_setup(&self) -> bool {
+        self.player.in_setup()
+    }
+
     /// Searches the turn (or setup), from one root or a decision at a time
     /// (`set_whole_turn`, `set_whole_setup`), and returns (notation, root
     /// value, total playouts).

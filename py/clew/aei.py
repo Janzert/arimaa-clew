@@ -21,8 +21,11 @@ path; 0 searches a decision at a time, each with ``visits``),
 ``setup_visits`` in all, 65536 by default, and each placement sampled at
 ``setup_temp``; 0 searches each placement with ``setup_visits``), and the
 standard time-control options, which set each turn's time: with visits a
-cap, with visits 0 the budget, except in a setup, which always searches
-``setup_visits`` (AEI gives only the move time, but a setup gets more).
+cap, with visits 0 the budget. ``setup_minimum`` (seconds, 0 by default;
+60 for arimaa.com, whose setups get at least a minute, which AEI doesn't
+say) is the least move time a setup gets. A setup stops at its time too, or at
+``setup_visits``: AEI gives only the move time and a setup often gets more,
+so this errs on the safe side.
 With visits 0 and no time control, a turn gets ``FALLBACK_VISITS``. Searches stop at their own deadline;
 ``stop`` and pondering are accepted and ignored.
 
@@ -95,6 +98,7 @@ class Aei:
         self.setup_visits = setup_visits
         self.max_visits = MAX_VISITS
         self.batch = 32
+        self.setup_minimum = 0.0
         self.tc = {}
         self.evals = 0
 
@@ -126,17 +130,20 @@ class Aei:
         """Time for this turn from the time control, or 0 for none.
 
         A time control with no time a move (reserve only, such as 0s/40s)
-        still gets its share of the reserve."""
+        still gets its share of the reserve. A setup's move time is at least
+        ``setup_minimum``, which a turn time limit doesn't cut short."""
+        setup = self.setup_minimum if self.engine.in_setup() else 0.0
         move = self.tc.get("tcmove", 0.0)
         side = self.engine.side_to_move()
         reserve = self.tc.get("greserve" if side == "g" else "sreserve", self.tc.get("tcreserve", 0.0))
         if move <= 0 and reserve <= 0:
             return 0.0
+        move = max(move, setup)
         used = self.tc.get("moveused", 0.0)
         budget = move * 0.85 + reserve * 0.05 - used
         turntime = self.tc.get("tcturntime", 0.0)
         if turntime > 0:
-            budget = min(budget, turntime * 0.85)
+            budget = min(budget, max(turntime, setup) * 0.85)
         return max(budget - 0.3, 0.1)
 
     def go(self):
@@ -189,6 +196,8 @@ class Aei:
                         self.setup_visits = int(value)
                     elif name == "batch":
                         self.batch = int(value)
+                    elif name == "setup_minimum":
+                        self.setup_minimum = float(value)
                     elif name == "setup_temp":
                         self.engine.set_setup_temp(float(value))
                     elif name == "whole_turn":
