@@ -199,3 +199,23 @@ def test_play_outputs_give_the_turns_left_head_in_turns():
     assert torch.allclose(p, out["policy"], atol=1e-6)
     assert torch.allclose(v, torch.tanh(out["value"]), atol=1e-6)
     assert torch.allclose(t, out["turns_left"].clamp(min=0) * TURNS_LEFT_SCALE, atol=1e-5)
+
+
+def test_dense_saves_follow_their_own_schedule():
+    from clew.run import due_saves
+
+    tc = {"checkpoint_factor": 1.4, "dense_from": 100.0, "dense_factor": 1.05}
+    st = {"next_checkpoint": 0.0}
+    saved = {}
+    total = 1.0
+    while total < 1000:
+        for sub in due_saves(st, total, tc, stop=False):
+            saved.setdefault(sub, []).append(total)
+        total *= 1.01
+    assert saved[""][0] == 1.0 and all(b / a >= 1.4 for a, b in zip(saved[""], saved[""][1:]))
+    dense = saved["dense"]
+    assert dense[0] >= 100 and dense[0] < 101.01
+    assert all(1.05 <= b / a < 1.07 for a, b in zip(dense, dense[1:]))
+    # The last generation is always saved to nets/, and old configs get the defaults.
+    assert "" in due_saves(st, total, tc, stop=True)
+    assert due_saves({"next_checkpoint": 1e30}, 2e16, {"checkpoint_factor": 1.4}, stop=False) == ["dense"]
