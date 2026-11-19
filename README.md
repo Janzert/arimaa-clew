@@ -79,9 +79,27 @@ The standalone engine:
     target/release/clew bench --net NET.onnx            # the net's speed alone
     python -m clew.check_engine NET.pt NET.onnx         # the same as Python's?
 
-For analysis in a GUI, set the engine's `visits` option to 0: with no time
-control, `go` then searches until `stop`, reporting the score, playouts and
-principal variation as it goes. With a time control it searches by time.
+Its `visits` option is 0 by default: with a time control it searches by
+time, and with none (analysis in a GUI) `go` searches until `stop`,
+reporting the score, playouts and principal variation as it goes. A
+nonzero `visits` caps a turn's playouts; the time control can still stop
+it sooner. Setups search `setup_visits` (16,384) at most, also stopping
+at the move's time (at least `setup_minimum` seconds, which a controller
+that gives setups more time, such as arimaa.com's minute, sets; AEI
+doesn't say). `engine.json` lists the options with descriptions.
+
+## Releases
+
+Pushing a tag like `v2026.11.20` runs `.github/workflows/release.yml`:
+it builds the engine for Linux x86_64, Windows x86_64 and macOS aarch64,
+packages each with the nets `release/nets.json` lists, smoke tests every
+archive as a controller would start it, and publishes the archives with
+an engine manifest a net (`clew-r009-3e17.json` and so on; AEI's
+`ENGINE_MANIFEST.md`), so each net is its own engine in a controller
+such as Howdah. The nets come from the `nets-v1` release, and only those
+in [docs/NETS.md](docs/NETS.md) are accepted. `release/release.py` does
+the steps, and runs locally too (its docstring has the commands). Run by
+hand, the workflow does everything but publish.
 
 ## License
 

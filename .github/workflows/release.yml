@@ -1,0 +1,186 @@
+name: Release
+
+# A tag like v2026.11.20 builds the engine for each platform, packages it
+# with the public nets it runs, and publishes a GitHub release with the
+# archives and an engine manifest (AEI's ENGINE_MANIFEST.md) for each net,
+# such as clew-r009-3e17.json, so each net shows in a controller as its
+# own engine. Controllers find the newest release through
+# releases/latest/download/<manifest>.
+#
+# The nets come from the nets-v1 release (published by hand, not marked
+# latest; docs/NETS.md), never from the repo, and release/release.py
+# refuses any whose sha256 isn't in docs/NETS.md's Files table. Which nets
+# ship, and their manifests' names, are in release/nets.json; the rest of
+# each manifest is engine.json.
+#
+# Versions are the release date, vYEAR.MONTH.DAY without zero padding, as
+# Sharp's and OpFor's are. A second release on the same day adds a fourth
+# number: v2026.11.20.1.
+#
+# Run by hand (workflow_dispatch), it builds, packages, smoke tests and
+# writes the manifests as artifacts, without publishing anything.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  NETS_TAG: nets-v1
+  # No debug info in the shipped binary (the dev profile keeps it).
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+  CARGO_PROFILE_RELEASE_STRIP: "true"
+
+jobs:
+  nets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download the public nets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir nets
+          for net in $(python3 -c 'import json; print(" ".join(n["net"] for n in json.load(open("release/nets.json"))))'); do
+            gh release download "$NETS_TAG" -R "$GITHUB_REPOSITORY" -p "$net" -D nets
+          done
+      - name: Check them against docs/NETS.md
+        run: python3 release/release.py check-nets nets
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nets
+          path: nets/
+          if-no-files-found: error
+
+  build:
+    needs: nets
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # The oldest supported Ubuntu, so the binary runs on older glibc.
+          - { os: ubuntu-22.04, platform: linux-x86_64 }
+          - { os: windows-latest, platform: windows-x86_64 }
+          - { os: macos-latest, platform: macos-aarch64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      # ONNX Runtime 1.31's static libraries need MSVC 14.44 or newer.
+      - name: Check the MSVC toolset
+        if: runner.os == 'Windows'
+        run: |
+          vs=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationPath)
+          msvc=$(ls "$vs/VC/Tools/MSVC" | sort -V | tail -1)
+          echo "MSVC $msvc in $vs"
+          python3 -c "import sys; v = tuple(map(int, '$msvc'.split('.')[:2])); sys.exit(v < (14, 44))" ||
+            { echo "::error::MSVC $msvc is older than 14.44"; exit 1; }
+
+      - name: Build the engine
+        run: cargo build --release --locked -p clew-engine
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: nets
+          path: nets
+
+      - name: Package
+        run: |
+          exe=target/release/clew; [ "$RUNNER_OS" = Windows ] && exe=target/release/clew.exe
+          python release/release.py package ${{ matrix.platform }} "$exe" nets dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+
+  manifests:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: dist
+      - name: Write the engine manifests
+        env:
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v0.0.0-test' }}
+        run: |
+          python3 release/release.py manifests dist "$TAG" "$GITHUB_REPOSITORY"
+          cat dist/*.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-files
+          path: dist/
+
+  # Each platform's archive, unpacked and started as a controller would
+  # from each manifest: the AEI handshake, a setup and a move at 2 s a
+  # move, each within its time.
+  smoke:
+    needs: manifests
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-files
+          path: dist
+      - run: python release/release.py smoke dist
+
+  release:
+    needs: smoke
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-files
+          path: dist
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --latest --title "Clew $TAG" \
+              --notes "Clew ${TAG#v}, with its public nets (docs/NETS.md). Install a net from a controller that reads engine manifests (clew-<net>.json), or unpack the archive for your platform and run clew/clew --net clew/nets/<net>.onnx."
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/*
+
+      - name: Check the published files against the manifests
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, urllib.request
+
+          base = f"https://github.com/{os.environ['REPO']}/releases/download/{os.environ['TAG']}"
+          nets = json.load(open("release/nets.json"))
+          for n in nets:
+              manifest = json.load(urllib.request.urlopen(f"{base}/clew-{n['key']}.json"))
+              for platform, d in manifest["downloads"].items():
+                  digest = hashlib.sha256(urllib.request.urlopen(d["url"]).read()).hexdigest()
+                  assert digest == d["sha256"], f"{n['key']} {platform}: {digest} != {d['sha256']}"
+                  print(f"{n['key']} {platform}: ok")
+          PY

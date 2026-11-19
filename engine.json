@@ -1,0 +1,73 @@
+{
+  "manifest_version": 1,
+  "id": "github.com/Janzert/arimaa-clew",
+  "name": "Clew",
+  "version": "dev",
+  "author": "Brian Haskin Jr.",
+  "description": "An AlphaZero-style Arimaa engine, trained by self-play from random weights: no human games, no handcrafted evaluation.",
+  "homepage": "https://github.com/Janzert/arimaa-clew",
+  "license": "MIT",
+  "options": [
+    {
+      "name": "visits",
+      "type": "spin",
+      "default": 0,
+      "min": 0,
+      "description": "Playouts a turn at most; the time control can stop the search sooner. 0 searches by time alone, and with no time control analyses until stop."
+    },
+    {
+      "name": "max_visits",
+      "type": "spin",
+      "default": 8000000,
+      "min": 1,
+      "description": "The most playouts a turn when searching by time. Bounds memory: about 0.5 KB a playout."
+    },
+    {
+      "name": "setup_visits",
+      "type": "spin",
+      "default": 16384,
+      "min": 0,
+      "description": "Playouts for the setup (or each placement, with whole_setup off). The move's time can stop it sooner. 0 uses visits."
+    },
+    {
+      "name": "setup_minimum",
+      "type": "float",
+      "default": 0,
+      "min": 0,
+      "description": "The least move time a setup gets, in seconds, when the controller gives setups more than a move (60 on arimaa.com). AEI doesn't say, so 0 means the plain move time."
+    },
+    {
+      "name": "whole_turn",
+      "type": "check",
+      "default": true,
+      "description": "Search a move's whole turn from one root and play the most visited path. Off searches each step on its own."
+    },
+    {
+      "name": "whole_setup",
+      "type": "check",
+      "default": true,
+      "description": "Search the whole setup from one root. Off searches each placement on its own."
+    },
+    {
+      "name": "setup_temp",
+      "type": "float",
+      "default": 0.3,
+      "min": 0,
+      "description": "Sample each placement from the search's visits at this temperature, so games don't all start the same. 0 plays the most visited."
+    },
+    {
+      "name": "turns_slope",
+      "type": "float",
+      "default": 0.01,
+      "min": 0,
+      "description": "How much the search prefers ending a won game sooner (and putting off a lost one), per turn. 0 for off."
+    },
+    {
+      "name": "batch",
+      "type": "spin",
+      "default": 32,
+      "min": 1,
+      "description": "Positions per network call. Larger batches are faster per position but make the search a little less focused."
+    }
+  ]
+}

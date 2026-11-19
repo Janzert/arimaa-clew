@@ -69,3 +69,17 @@ commit that added this file, with PyTorch 2.14.1 and ONNX opset 18;
 exporting again gives the same bytes. Downloads will be at
 `https://github.com/Janzert/arimaa-clew/releases/download/nets-v1/<file>`
 once the release is out.
+
+## Publishing nets
+
+`nets-v1` is published by hand, before the first engine release, and
+never marked latest (the engine releases are, so controllers find their
+manifests through `releases/latest`):
+
+    python release/release.py check-nets DIR     # every file in DIR is listed above
+    gh release create nets-v1 --latest=false --title "Clew nets v1" DIR/*
+
+A new public net gets a row in both tables here first, then goes in a
+new nets release (`nets-v2`, with every public net), and in
+`release/nets.json` to ship in the engine archives; the workflow's
+`NETS_TAG` names the nets release it downloads from.

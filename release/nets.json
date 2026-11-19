@@ -1,0 +1,14 @@
+[
+  {
+    "key": "r009-3e17",
+    "name": "Clew r009 3e17",
+    "net": "net-000894-3.001e+17.onnx",
+    "description": "Run r009's net at 3e17 training FLOPs. Beat full bot_Sharp 99-1 at 2 s a move on one CPU thread."
+  },
+  {
+    "key": "r001-1e17",
+    "name": "Clew r001 1e17",
+    "net": "net-000296-1.002e+17.onnx",
+    "description": "Run r001's net at 1e17 training FLOPs, about even with full bot_Sharp at 2 s a move on a GPU."
+  }
+]
