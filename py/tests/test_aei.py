@@ -104,3 +104,19 @@ def test_scores_match_the_standalone_engine(capsys):
     assert 0.0 <= rate <= 1.0
     # The win rate is sent to 3 places, the score from the exact chance.
     assert centi_rabbits(rate - 0.0005) <= score <= centi_rabbits(rate + 0.0005)
+
+
+def test_tcsetup_gives_the_setup_its_minimum():
+    a = Aei("uniform", "cpu", visits=0, setup_visits=8)
+    a.engine.new_game()
+    a.tc.update(tcmove=2.0, tcreserve=30.0, greserve=30.0, tcturntime=10.0)
+    plain = a.turn_seconds()
+    a.tc["tcsetup"] = 60.0
+    assert abs(a.turn_seconds() - (60 * 0.85 - 0.3)) < 1e-9, "the turn limit doesn't cut it short"
+    a.setup_minimum = 90.0
+    assert abs(a.turn_seconds() - (min(90 * 0.85 + 1.5, 90 * 0.85) - 0.3)) < 1e-9, "the option raises it"
+    a.setup_minimum = 30.0
+    assert abs(a.turn_seconds() - (60 * 0.85 - 0.3)) < 1e-9, "but doesn't lower it"
+    a.tc["tcsetup"] = 0.0
+    a.setup_minimum = 0.0
+    assert a.turn_seconds() == plain

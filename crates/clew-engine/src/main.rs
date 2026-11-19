@@ -18,9 +18,9 @@
 //! decision at a time), `whole_setup` (1, the default, the same for a
 //! setup, with `setup_visits` in all, 16384 by default here; 0 that many a
 //! placement), `setup_minimum` (the least move time a setup gets, in
-//! seconds: 60 on arimaa.com, whose setups get at least a minute; AEI
-//! has no option for it, so 0, the plain move time, by default), and the
-//! standard time controls. A setup also stops at its move's time, so a
+//! seconds, raising AEI's standard `tcsetup`, which controllers send:
+//! the larger of the two counts; 0 by default, so `tcsetup` decides), and
+//! the standard time controls. A setup also stops at its move's time, so a
 //! slow machine plays a shallower setup instead of losing on time. Only the defaults of `visits` and `setup_visits`
 //! differ from Python's (1600 and 65536 there).
 //!
@@ -75,6 +75,7 @@ const TIME_OPTIONS: &[&str] = &[
     "tctotal",
     "tcturns",
     "tcturntime",
+    "tcsetup",
     "greserve",
     "sreserve",
     "gused",
@@ -172,7 +173,8 @@ struct Aei {
     setup_visits: u32,
     max_visits: u32,
     batch: u32,
-    /// The least move time a setup gets, in seconds (`setup_minimum`).
+    /// The least move time a setup gets, in seconds (`setup_minimum`),
+    /// if more than `tcsetup`.
     setup_minimum: f64,
     tc: HashMap<String, f64>,
     input: Input,
@@ -227,11 +229,10 @@ impl Aei {
     /// Time for this turn from the time control, or 0 for none. A time
     /// control with no time a move (reserve only, such as 0s/40s) still
     /// gets its share of the reserve. A setup's move time is at least
-    /// `setup_minimum`, which a turn time limit doesn't cut short, as in
-    /// arimaa.com's rules; AEI has no option for it, so it's 0 (the
-    /// plain move time) unless the controller's config sets it.
+    /// `tcsetup` (or `setup_minimum`, if more), which a turn time limit
+    /// doesn't cut short, as in arimaa.com's rules and AEI's.
     fn turn_seconds(&self) -> f64 {
-        let setup = if self.player.in_setup() { self.setup_minimum } else { 0.0 };
+        let setup = if self.player.in_setup() { setup_minimum(&self.tc, self.setup_minimum) } else { 0.0 };
         turn_seconds(&self.tc, self.player.side_to_move(), setup)
     }
 
@@ -369,6 +370,12 @@ impl Aei {
         }
         Ok(true)
     }
+}
+
+/// The least move time a setup gets: AEI's `tcsetup` from `tc`, or the
+/// `setup_minimum` option if that's more (0 for either is none).
+fn setup_minimum(tc: &HashMap<String, f64>, option: f64) -> f64 {
+    tc.get("tcsetup").copied().unwrap_or(0.0).max(option)
 }
 
 /// A turn's time from the time-control options `tc`, for `side` (`g` or
@@ -601,5 +608,17 @@ mod tests {
         assert!(close(turn_seconds(&tc, "g", 1.0), turn_seconds(&tc, "g", 0.0)));
         // No time control stays none (analysis), minimum or not.
         assert_eq!(turn_seconds(&HashMap::new(), "g", 60.0), 0.0);
+    }
+
+    #[test]
+    fn tcsetup_sets_the_setup_minimum_and_the_option_raises_it() {
+        let mut tc: HashMap<String, f64> = HashMap::new();
+        assert_eq!(setup_minimum(&tc, 0.0), 0.0, "neither: the plain move time");
+        assert_eq!(setup_minimum(&tc, 60.0), 60.0, "the option alone, for controllers without tcsetup");
+        tc.insert("tcsetup".into(), 60.0);
+        assert_eq!(setup_minimum(&tc, 0.0), 60.0);
+        assert_eq!(setup_minimum(&tc, 30.0), 60.0, "the option doesn't lower it");
+        assert_eq!(setup_minimum(&tc, 90.0), 90.0);
+        assert!(TIME_OPTIONS.contains(&"tcsetup"));
     }
 }

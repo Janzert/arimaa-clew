@@ -84,9 +84,9 @@ time, and with none (analysis in a GUI) `go` searches until `stop`,
 reporting the score, playouts and principal variation as it goes. A
 nonzero `visits` caps a turn's playouts; the time control can still stop
 it sooner. Setups search `setup_visits` (16,384) at most, also stopping
-at the move's time (at least `setup_minimum` seconds, which a controller
-that gives setups more time, such as arimaa.com's minute, sets; AEI
-doesn't say). `engine.json` lists the options with descriptions.
+at the move's time, which is at least AEI's `tcsetup` (arimaa.com's
+minute; controllers send it) or the `setup_minimum` option, if that's
+more, for controllers that don't. `engine.json` lists the options with descriptions.
 
 ## Releases
 

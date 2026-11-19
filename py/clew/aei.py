@@ -21,11 +21,11 @@ path; 0 searches a decision at a time, each with ``visits``),
 ``setup_visits`` in all, 65536 by default, and each placement sampled at
 ``setup_temp``; 0 searches each placement with ``setup_visits``), and the
 standard time-control options, which set each turn's time: with visits a
-cap, with visits 0 the budget. ``setup_minimum`` (seconds, 0 by default;
-60 for arimaa.com, whose setups get at least a minute, which AEI doesn't
-say) is the least move time a setup gets. A setup stops at its time too, or at
-``setup_visits``: AEI gives only the move time and a setup often gets more,
-so this errs on the safe side.
+cap, with visits 0 the budget. A setup's move time is at least AEI's
+``tcsetup`` (60 on arimaa.com, whose setups get at least a minute), or
+``setup_minimum`` (seconds, 0 by default) if that's more, for controllers
+that don't send ``tcsetup``. A setup stops at its time too, or at
+``setup_visits``.
 With visits 0 and no time control, a turn gets ``FALLBACK_VISITS``. Searches stop at their own deadline;
 ``stop`` and pondering are accepted and ignored.
 
@@ -49,7 +49,7 @@ from . import Engine
 from . import devflops
 
 TIME_OPTIONS = {
-    "tcmove", "tcreserve", "tcpercent", "tcmax", "tctotal", "tcturns", "tcturntime",
+    "tcmove", "tcreserve", "tcpercent", "tcmax", "tctotal", "tcturns", "tcturntime", "tcsetup",
     "greserve", "sreserve", "gused", "sused", "lastmoveused", "moveused",
 }
 
@@ -131,8 +131,9 @@ class Aei:
 
         A time control with no time a move (reserve only, such as 0s/40s)
         still gets its share of the reserve. A setup's move time is at least
-        ``setup_minimum``, which a turn time limit doesn't cut short."""
-        setup = self.setup_minimum if self.engine.in_setup() else 0.0
+        ``tcsetup`` (or ``setup_minimum``, if more), which a turn time limit
+        doesn't cut short."""
+        setup = max(self.tc.get("tcsetup", 0.0), self.setup_minimum) if self.engine.in_setup() else 0.0
         move = self.tc.get("tcmove", 0.0)
         side = self.engine.side_to_move()
         reserve = self.tc.get("greserve" if side == "g" else "sreserve", self.tc.get("tcreserve", 0.0))

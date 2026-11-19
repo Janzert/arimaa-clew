@@ -34,7 +34,7 @@
       "type": "float",
       "default": 0,
       "min": 0,
-      "description": "The least move time a setup gets, in seconds, when the controller gives setups more than a move (60 on arimaa.com). AEI doesn't say, so 0 means the plain move time."
+      "description": "The least move time a setup gets, in seconds, for controllers that don't send AEI's tcsetup (arimaa.com gives a minute). The larger of the two counts, so 0 leaves it to tcsetup."
     },
     {
       "name": "whole_turn",
