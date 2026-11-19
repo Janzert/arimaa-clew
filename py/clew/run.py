@@ -192,6 +192,12 @@ def main(argv=None):
         opt.load_state_dict(saved["opt"])
         st = saved["st"]
         log(f"resumed at generation {st['generation']}")
+        # The optimizer's state carries the learning rate it was saved
+        # with; the config's wins, so a run can be extended at a new rate.
+        for g in opt.param_groups:
+            if g["lr"] != tc["lr"]:
+                log(f"learning rate {g['lr']} -> {tc['lr']} (config)")
+                g["lr"] = tc["lr"]
     log(f"net {cfg['net']}: {infer_flops / 1e6:.1f} MFLOP per evaluation, {train_flops / 1e6:.1f} per training forward")
     spc = {k: v for k, v in cfg["selfplay"].items() if not k.startswith("_")}
     half = max(1, spc.pop("games") // 2)
