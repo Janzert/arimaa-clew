@@ -8,7 +8,9 @@ and returns ``logits`` (batch, NUM_ACTIONS), ``value`` (batch,) in [-1, 1]
 left in the game: only what the search uses. The number
 of input planes tells the engine the net's mode (single steps, features).
 Metadata: ``clew_net`` (the checkpoint's file name) and ``clew_flops``
-(nominal FLOPs a position).
+(nominal FLOPs a position). The exporter's own debugging metadata (stack
+traces with the exporting machine's paths, module names) is dropped, so a
+published net carries nothing but the graph, its weights and those two.
 
 ``--check N`` compares ONNX Runtime's outputs with PyTorch's on N random
 inputs, when onnxruntime is installed.
@@ -56,6 +58,7 @@ def export(net_path, out_path):
     import onnx
 
     m = onnx.load(out_path)
+    strip_debug(m)
     for key, value in (
         ("clew_net", os.path.basename(net_path)),
         ("clew_flops", str(count_flops(net, aux=False))),
@@ -64,6 +67,35 @@ def export(net_path, out_path):
         p.key, p.value = key, value
     onnx.save(m, out_path)
     return model, net.cfg.in_planes
+
+
+def strip_debug(m):
+    """Drops the exporter's metadata from the graph, its nodes, values and
+    functions (the model's own metadata_props are kept)."""
+    def graph(g):
+        del g.metadata_props[:]
+        g.doc_string = ""
+        for v in list(g.input) + list(g.output) + list(g.value_info) + list(g.initializer):
+            del v.metadata_props[:]
+            v.doc_string = ""
+        nodes(g.node)
+
+    def nodes(ns):
+        for n in ns:
+            del n.metadata_props[:]
+            n.doc_string = ""
+            for a in n.attribute:
+                if a.HasField("g"):
+                    graph(a.g)
+                for sub in a.graphs:
+                    graph(sub)
+
+    graph(m.graph)
+    for f in m.functions:
+        del f.metadata_props[:]
+        f.doc_string = ""
+        nodes(f.node)
+    m.doc_string = ""
 
 
 def check(model, in_planes, out_path, n):
