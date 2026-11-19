@@ -47,7 +47,12 @@ Clew on a GPU. Elo with 95% intervals.
 
 The pool is a round robin at 2 s a move with Clew at 3,200 visits a
 turn, anchored at OpFor = 0 (2026-11-19). r001's 1e17 net also beat
-full OpFor 36–4 head to head. How the tests are run is in
+full OpFor 36–4 head to head.
+
+**Without a GPU.** The Rust engine with r009 3e17's `.onnx` on one CPU
+thread of a Ryzen 7 9800X3D (about 4,400 evaluations a second, a little
+under the 5,500 that 4 cores of a Ryzen AI 7 350 laptop give) beat
+full Sharp 99–1 at 2 s a move, +798 [+608, +∞] (100 games, 2026-11-19). How the tests are run is in
 [EVALUATION.md](EVALUATION.md).
 
 ## Files
