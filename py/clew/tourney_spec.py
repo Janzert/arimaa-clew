@@ -1,9 +1,11 @@
 """A howdah-tourney test spec for a Clew net against another AEI engine.
 
     python -m clew.tourney_spec NET.pt --launcher PATH --opponent PROGRAM \\
-        [--opponent-option depth=4 ...] [--visits 200 | --visits 0 (by time)] [--pairs 50] [--tc 3s/30s/100/0/150t]
+        [--opponent-option depth=4 ...] [--visits 1024 | --visits 0 (by time)] [--pairs 50] [--tc 30s/2m/100/0/150t]
 
-Prints the TOML. ``--launcher`` is a script that runs ``python -m clew.aei``
+Prints the TOML, following docs/EVALUATION.md: visits count the whole turn,
+and setups are searched a placement at a time (``whole_setup`` 0,
+``--setup-visits`` 64) and sampled at ``setup_temp`` 0.5, so games differ. ``--launcher`` is a script that runs ``python -m clew.aei``
 with the right interpreter (howdah-tourney copies an engine's program, so
 the interpreter itself can't be the program). Clew is engine 0, as the
 engine under test.
@@ -25,10 +27,12 @@ def main(argv=None):
     ap.add_argument("--opponent-name")
     ap.add_argument("--opponent-arg", action="append", default=[])
     ap.add_argument("--opponent-option", action="append", default=[], help="NAME=VALUE")
-    ap.add_argument("--visits", type=int, default=200)
+    ap.add_argument("--visits", type=int, default=1024, help="playouts a turn; 0 searches by time")
+    ap.add_argument("--setup-visits", type=int, default=64)
+    ap.add_argument("--setup-temp", default="0.5")
     ap.add_argument("--pairs", type=int, default=50)
-    ap.add_argument("--concurrency", type=int, default=2)
-    ap.add_argument("--tc", default="3s/30s/100/0/150t")
+    ap.add_argument("--concurrency", type=int, default=3)
+    ap.add_argument("--tc", default="30s/2m/100/0/150t")
     ap.add_argument("--name")
     args = ap.parse_args(argv)
     net = os.path.abspath(args.net)
@@ -43,7 +47,8 @@ def main(argv=None):
         "[[engines]]",
         f"name = {quote(clew_name)}",
         f"program = {quote(os.path.abspath(args.launcher))}",
-        f"args = [{', '.join(quote(a) for a in ['--net', net, '--visits', str(args.visits)])}]",
+        f"args = [{', '.join(quote(a) for a in ['--net', net, '--visits', str(args.visits), '--setup-visits', str(args.setup_visits)])}]",
+        f"options = {{ setup_temp = {args.setup_temp}, whole_setup = 0 }}",
         "",
         "[[engines]]",
         f"name = {quote(opp_name)}",

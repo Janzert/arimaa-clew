@@ -18,7 +18,8 @@ Early: the pieces of the training loop work end to end, and the first
 runs are under way. Nothing is tuned yet.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the design, the compute accounting
-and the experiments. [docs/transcripts/](docs/transcripts/) has the
+and the experiments, and [docs/EVALUATION.md](docs/EVALUATION.md) for how
+nets are tested and a run's final net is chosen. [docs/transcripts/](docs/transcripts/) has the
 transcript of the Claude Code session that planned Clew and started it.
 
 - **`crates/clew-core`**: the rules, over a bitboard seen from the side
