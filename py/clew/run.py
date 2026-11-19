@@ -6,12 +6,13 @@ RUN_DIR keeps ``config.json``, ``shards/`` (self-play records), ``nets/``
 (nets saved at log-spaced training compute, and the last one; ``nets/dense/``
 has more from ``dense_from`` FLOPs on, every ``dense_factor``, to choose a final
 net among), ``state.pt`` (the latest net
-and optimizer, to resume), and ``ledger.jsonl``: after each generation, the
+and optimizer, and the EMA of the weights if ``ema`` is on, to resume), and ``ledger.jsonl``: after each generation, the
 compute so far in nominal network FLOPs (self-play inference plus training,
 three times a forward pass per sample) with the losses and game stats.
 """
 
 import argparse
+import copy
 import json
 import os
 import time
@@ -24,7 +25,7 @@ from . import FEATURE_PLANES, NUM_ACTIONS, NUM_PLANES, NUM_PLANES_SINGLE, SelfPl
 PASS_INDEX = NUM_ACTIONS - 1
 from .data import FIELDS, Window, _concat, make_batch, save_shard
 from .model import GraphedInference, Net, NetConfig, count_flops
-from .train import LossWeights, make_optimizer, train_step
+from .train import LossWeights, ema_update, make_optimizer, train_step
 
 DEFAULTS = {
     "net": NetConfig().to_dict(),
@@ -42,6 +43,10 @@ DEFAULTS = {
         # net is chosen by matches among the last few.
         "dense_from": 1e16,
         "dense_factor": 1.05,
+        # Above 0, self-play and the saved nets use an exponential moving
+        # average of the weights with this decay per training step; the
+        # optimizer still trains the raw weights. 0 means off.
+        "ema": 0.0,
         # Sample by surprise weight (KataGo) and mirror half the samples.
         "surprise": True,
         "mirror": True,
@@ -198,6 +203,17 @@ def main(argv=None):
             if g["lr"] != tc["lr"]:
                 log(f"learning rate {g['lr']} -> {tc['lr']} (config)")
                 g["lr"] = tc["lr"]
+    # The net that plays self-play and is saved: the EMA if there is one.
+    decay = tc.get("ema", 0.0)
+    ema = None
+    if decay:
+        ema = copy.deepcopy(model)
+        if os.path.exists(state_path) and saved.get("ema"):
+            ema.load_state_dict(saved["ema"])
+        else:
+            log(f"EMA of the weights (decay {decay}) starts from the current weights")
+        ema.requires_grad_(False)
+    play = ema if ema is not None else model
     log(f"net {cfg['net']}: {infer_flops / 1e6:.1f} MFLOP per evaluation, {train_flops / 1e6:.1f} per training forward")
     spc = {k: v for k, v in cfg["selfplay"].items() if not k.startswith("_")}
     half = max(1, spc.pop("games") // 2)
@@ -205,14 +221,14 @@ def main(argv=None):
     window = Window(os.path.join(args.run_dir, "shards"))
     graphs = None
     if device == "cuda" and cfg.get("cuda_graphs", True):
-        graphs = [GraphedInference(model, half, device) for _ in sps]
+        graphs = [GraphedInference(play, half, device) for _ in sps]
     t_start = time.time()
     ledger = open(os.path.join(args.run_dir, "ledger.jsonl"), "a")
     while True:
         t0 = time.time()
         before = combined_stats(sps)
         evals0, games0 = before["evals"], before["games"]
-        recs = generate(sps, model, device, tc["shard_samples"], graphs)
+        recs = generate(sps, play, device, tc["shard_samples"], graphs)
         stats = combined_stats(sps)
         n = len(recs["z"])
         pass_share = pass_after_one_step(recs)
@@ -231,6 +247,8 @@ def main(argv=None):
                 batch = make_batch(window, tc["batch"], rng, device, tc["q_mix"], single, tc.get("mirror", True),
                                    features)
                 _, terms = train_step(model, opt, batch, weights)
+                if ema is not None:
+                    ema_update(ema, model, decay)
                 for k, v in terms.items():
                     terms_avg[k] = terms_avg.get(k, 0.0) + v / steps
             st["train_samples"] += steps * tc["batch"]
@@ -276,8 +294,11 @@ def main(argv=None):
             d = os.path.join(args.run_dir, "nets", sub)
             os.makedirs(d, exist_ok=True)
             path = os.path.join(d, f"net-{st['generation']:06d}-{total:.3e}.pt")
-            torch.save({"model": model.state_dict(), "cfg": cfg, "flops": total, "st": dict(st)}, path)
-        torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "st": st, "cfg": cfg}, state_path + ".tmp")
+            torch.save({"model": play.state_dict(), "cfg": cfg, "flops": total, "st": dict(st)}, path)
+        state = {"model": model.state_dict(), "opt": opt.state_dict(), "st": st, "cfg": cfg}
+        if ema is not None:
+            state["ema"] = ema.state_dict()
+        torch.save(state, state_path + ".tmp")
         os.replace(state_path + ".tmp", state_path)
         if stop:
             break

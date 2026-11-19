@@ -63,6 +63,20 @@ def make_optimizer(model, lr, weight_decay=3e-5, momentum=0.9):
     )
 
 
+@torch.no_grad()
+def ema_update(ema, model, decay):
+    """Move ``ema``'s weights and batch-norm statistics toward ``model``'s:
+    ema = decay * ema + (1 - decay) * model. Integer buffers (batch
+    counts) are copied. In place, so a CUDA graph of ``ema`` sees it."""
+    for e, p in zip(ema.parameters(), model.parameters()):
+        e.lerp_(p, 1.0 - decay)
+    for e, b in zip(ema.buffers(), model.buffers()):
+        if e.dtype.is_floating_point:
+            e.lerp_(b, 1.0 - decay)
+        else:
+            e.copy_(b)
+
+
 def train_step(model, opt, batch, w: LossWeights, clip=5.0):
     model.train()
     out = model(batch["x"], aux=True)

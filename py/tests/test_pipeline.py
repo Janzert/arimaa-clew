@@ -219,3 +219,25 @@ def test_dense_saves_follow_their_own_schedule():
     # The last generation is always saved to nets/, and old configs get the defaults.
     assert "" in due_saves(st, total, tc, stop=True)
     assert due_saves({"next_checkpoint": 1e30}, 2e16, {"checkpoint_factor": 1.4}, stop=False) == ["dense"]
+
+
+def test_ema_moves_weights_and_batch_norm_stats_toward_the_model():
+    import copy
+
+    from clew.train import ema_update
+
+    torch.manual_seed(0)
+    model = Net(NetConfig(blocks=1, channels=8, in_planes=clew.NUM_PLANES))
+    ema = copy.deepcopy(model)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(1.0)
+    model.train()
+    model(torch.randn(4, clew.NUM_PLANES, 8, 8))  # moves running stats and the batch count
+    before = [t.clone() for t in ema.state_dict().values()]
+    ema_update(ema, model, 0.75)
+    for (k, e), b, m in zip(ema.state_dict().items(), before, model.state_dict().values()):
+        if e.dtype.is_floating_point:
+            assert torch.allclose(e, 0.75 * b + 0.25 * m, atol=1e-6), k
+        else:
+            assert torch.equal(e, m), k
