@@ -194,7 +194,16 @@ class Aei:
             self.arrived.notify()
 
     def run(self, stream=None):
-        threading.Thread(target=self.read_input, args=(stream or sys.stdin,), daemon=True).start()
+        stream = stream or sys.stdin
+        # Read here until the net is loaded, and only then from a thread:
+        # on Windows, while a thread is blocked reading a pipe, loading
+        # PyTorch waits on the same handle until the next line arrives, so
+        # isready would go unanswered.
+        while self.net is None:
+            line = stream.readline()
+            if not line or not self.handle(line):
+                return
+        threading.Thread(target=self.read_input, args=(stream,), daemon=True).start()
         while True:
             with self.arrived:
                 while not self.pending:
