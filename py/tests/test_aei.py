@@ -122,6 +122,34 @@ def test_tcsetup_gives_the_setup_its_minimum():
     assert a.turn_seconds() == plain
 
 
+def test_turn_time_follows_tcmax_tcpercent_and_the_hard_limit(capsys):
+    """The cases of clew-engine's tests, which share the rule."""
+    a = Aei("uniform", "cpu", visits=0, setup_visits=8)
+    a.engine.new_game()
+    for _ in range(2):  # setups, at their own visits
+        a.go()
+        a.engine.make_move(bestmove(capsys)[0])
+
+    def at(**tc):
+        a.tc.clear()
+        a.tc.update(tc)
+        return a.turn_seconds()
+
+    close = lambda x, y: abs(x - y) < 1e-9
+    assert close(at(tcmove=30.0, greserve=50.0, tcmax=60.0), 25.5 + 2.5 - 0.3)
+    assert close(at(tcmove=30.0, greserve=60.0, tcmax=60.0), 30.0), "a full reserve uses all the move time"
+    assert close(at(tcmove=30.0, greserve=59.0, tcmax=60.0), 29.0)
+    assert close(at(tcmove=30.0, greserve=39.8, tcmax=40.0, tcpercent=50.0), 29.6)
+    assert close(at(tcmove=30.0, greserve=60.0, tcmax=60.0, moveused=10.0), 20.0)
+    assert close(at(tcmove=30.0, greserve=60.0), 25.5 + 3.0 - 0.3), "no cap, no floor"
+    assert close(at(tcmove=20.0, greserve=60.0, tcpercent=50.0), 18.5 + 3.0 - 0.3)
+    assert close(at(tcmove=20.0, greserve=60.0, tcpercent=0.0), 20.0 + 3.0 - 0.3)
+    assert close(at(tcmove=10.0, tcpercent=0.0), 10.0 - 1.3), "the lag margin"
+    assert close(at(tcmove=60.0, tcpercent=0.0), 60.0 - 3.0)
+    assert close(at(tcmove=10.0, greserve=300.0, tcturntime=12.0, moveused=5.0), 12.0 - 5.0 - 1.3)
+    assert close(at(tcmove=2.0, greserve=30.0, tcturntime=10.0), 1.7 + 1.5 - 0.3)
+
+
 def after_setups(capsys, a):
     a.engine.new_game()
     for _ in range(2):

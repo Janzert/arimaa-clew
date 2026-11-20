@@ -140,23 +140,39 @@ class Aei:
     def turn_seconds(self):
         """Time for this turn from the time control, or 0 for none.
 
-        A time control with no time a move (reserve only, such as 0s/40s)
-        still gets its share of the reserve. A setup's move time is at least
-        ``tcsetup`` (or ``setup_minimum``, if more), which a turn time limit
-        doesn't cut short."""
+        The plan is 85% of the move time and 5% of the reserve. Less of the
+        move time is held back as ``tcpercent`` falls, since only that share
+        of what's left is banked: at 0 the plan is all of it. A time control
+        with no time a move (reserve only, such as 0s/40s) still gets its
+        share of the reserve. A setup's move time is at least ``tcsetup``
+        (or ``setup_minimum``, if more), which a turn time limit doesn't cut
+        short. Out of a setup, when what's left would overflow ``tcmax``,
+        the turn uses at least enough that it doesn't. The turn never goes
+        past the most it can take (move time and reserve, and the turn
+        limit), less a margin for lag. As ``turn_seconds`` in clew-engine."""
         setup = max(self.tc.get("tcsetup", 0.0), self.setup_minimum) if self.engine.in_setup() else 0.0
-        move = self.tc.get("tcmove", 0.0)
+        move_time = self.tc.get("tcmove", 0.0)
         side = self.engine.side_to_move()
         reserve = self.tc.get("greserve" if side == "g" else "sreserve", self.tc.get("tcreserve", 0.0))
-        if move <= 0 and reserve <= 0:
+        if move_time <= 0 and reserve <= 0:
             return 0.0
-        move = max(move, setup)
+        banked = min(max(self.tc.get("tcpercent", 100.0) / 100.0, 0.0), 1.0)
+        move = max(move_time, setup)
         used = self.tc.get("moveused", 0.0)
-        budget = move * 0.85 + reserve * 0.05 - used
+        budget = move * (1.0 - 0.15 * banked) + reserve * 0.05 - used
         turntime = self.tc.get("tcturntime", 0.0)
         if turntime > 0:
             budget = min(budget, max(turntime, setup) * 0.85)
-        return max(budget - 0.3, 0.1)
+        budget -= 0.3
+        # Unused setup time is never banked, so only a move can overflow.
+        reserve_max = self.tc.get("tcmax", 0.0)
+        if setup <= 0 and reserve_max > 0 and banked > 0:
+            budget = max(budget, move_time - (reserve_max - reserve) / banked - used)
+        limit = move + reserve
+        if turntime > 0:
+            limit = min(limit, max(turntime, setup))
+        lag = 0.3 + min(0.1 * move, 2.7)
+        return max(min(budget, limit - used - lag), 0.1)
 
     def go(self):
         seconds = self.turn_seconds()
