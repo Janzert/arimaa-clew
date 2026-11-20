@@ -171,4 +171,34 @@ impl Engine {
             Err(e) => Err(net.error.take().unwrap_or_else(|| err(e))),
         }
     }
+
+    /// Ponders: searches the opponent's turn (with `evaluate` as in
+    /// `search_turn`) until `stop()` is true or `max_visits` playouts, so
+    /// the tree the next `search_turn` starts from has them. `stop` is
+    /// called before each batch. Does nothing in a setup or at the game's
+    /// end. Returns (playouts, network evaluations).
+    #[pyo3(signature = (evaluate, stop, max_visits, batch = 16))]
+    fn ponder(
+        &mut self,
+        py: Python<'_>,
+        evaluate: Bound<'_, PyAny>,
+        stop: Bound<'_, PyAny>,
+        max_visits: u32,
+        batch: u32,
+    ) -> PyResult<(u64, u64)> {
+        let mut net = PyEvaluator { py, evaluate: &evaluate, error: None };
+        let mut stop_error = None;
+        let mut should_stop = || match stop.call0().and_then(|v| v.is_truthy()) {
+            Ok(v) => v,
+            Err(e) => {
+                stop_error = Some(e);
+                true
+            }
+        };
+        let result = self.player.ponder(&mut net, max_visits, batch, &mut should_stop);
+        if let Some(e) = stop_error {
+            return Err(e);
+        }
+        result.map_err(|e| net.error.take().unwrap_or_else(|| err(e)))
+    }
 }

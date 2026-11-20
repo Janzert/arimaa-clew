@@ -120,3 +120,62 @@ def test_tcsetup_gives_the_setup_its_minimum():
     a.tc["tcsetup"] = 0.0
     a.setup_minimum = 0.0
     assert a.turn_seconds() == plain
+
+
+def after_setups(capsys, a):
+    a.engine.new_game()
+    for _ in range(2):
+        a.go()
+        a.engine.make_move(bestmove(capsys)[0])
+    a.go()  # gold's first move, so silver is to move and gold ponders
+    gold = bestmove(capsys)[0]
+    a.engine.make_move(gold)
+
+
+def test_pondering_runs_until_a_command_arrives_and_answers_isready(capsys):
+    import threading
+
+    a = Aei("uniform", "cpu", visits=16, setup_visits=8)
+    after_setups(capsys, a)
+
+    def later():
+        time.sleep(0.3)
+        with a.arrived:
+            a.pending.append("isready\n")
+        time.sleep(0.3)
+        with a.arrived:
+            a.pending.append("stop\n")
+            a.pending.append("makemove Ee2n\n")
+
+    t = threading.Thread(target=later)
+    t.start()
+    t0 = time.time()
+    a.handle("go ponder\n")
+    took = time.time() - t0
+    t.join()
+    out = capsys.readouterr().out.splitlines()
+    assert 0.5 < took < 3
+    assert "readyok" in out
+    assert not any(l.startswith("bestmove") for l in out)
+    pondered = int(next(l for l in out if l.startswith("log pondered")).split()[2])
+    assert pondered > 0
+    # The stop that ended it is swallowed; the move is left for the loop.
+    assert list(a.pending) == ["makemove Ee2n\n"]
+
+
+def test_pondering_does_nothing_in_a_setup(capsys):
+    a = Aei("uniform", "cpu", visits=16, setup_visits=8)
+    a.engine.new_game()
+    a.max_visits = 1000
+    a.handle("go ponder\n")
+    assert capsys.readouterr().out == ""
+
+
+def test_run_reads_commands_while_pondering(capsys):
+    import io
+
+    a = Aei("uniform", "cpu", visits=16, setup_visits=8)
+    after_setups(capsys, a)
+    a.run(io.StringIO("go ponder\nisready\nquit\n"))
+    out = capsys.readouterr().out.splitlines()
+    assert "readyok" in out and not any(l.startswith("bestmove") for l in out)

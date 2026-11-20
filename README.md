@@ -91,9 +91,10 @@ descriptions.
 
 `go ponder` searches through the opponent's turn until its `makemove`
 (or any other command), so the next turn's search starts with what it
-found. It sends no `bestmove`, as Sharp's doesn't. pyrimaa's gameroom
-ponders by default, and howdah-tourney does for an engine with
-`ponder = true`.
+found. It sends no `bestmove`, as Sharp's doesn't. `python -m clew.aei`
+ponders the same way. pyrimaa's gameroom sends `go ponder` with
+`ponder = true` in the bot's section of its config (it's off without
+one), and howdah-tourney does for an engine with `ponder = true`.
 
 ## Releases
 

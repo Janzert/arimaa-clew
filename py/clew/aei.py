@@ -27,7 +27,12 @@ cap, with visits 0 the budget. A setup's move time is at least AEI's
 that don't send ``tcsetup``. A setup stops at its time too, or at
 ``setup_visits``.
 With visits 0 and no time control, a turn gets ``FALLBACK_VISITS``. Searches stop at their own deadline;
-``stop`` and pondering are accepted and ignored.
+``stop`` is accepted and ignored.
+
+``go ponder`` searches the opponent's turn, up to ``max_visits``, in the
+tree the next ``go`` starts from, until any command but ``isready`` (which
+is answered while pondering) arrives; it sends no ``bestmove``, and a
+``stop`` that ends it is swallowed. It does nothing in a setup.
 
 Scores, as the standalone engine (``clew-engine``) sends them: ``info
 winrate`` is the mover's chance of winning, (value + 1) / 2, and ``info
@@ -41,9 +46,11 @@ controllers allow only a few seconds for ``aeiok`` but more for ``readyok``.
 """
 
 import argparse
+import collections
 import math
 import os
 import sys
+import threading
 
 from . import Engine
 from . import devflops
@@ -101,6 +108,10 @@ class Aei:
         self.setup_minimum = 0.0
         self.tc = {}
         self.evals = 0
+        # Lines read but not yet handled (None at the end of input), so a
+        # ponder can see the next command arrive; filled by ``run``'s reader.
+        self.pending = collections.deque()
+        self.arrived = threading.Condition()
 
     def load(self):
         import torch
@@ -159,9 +170,37 @@ class Aei:
         say(f"log playouts {playouts}, value {q:+.3f}")
         say(f"bestmove {move}")
 
-    def run(self):
-        for line in sys.stdin:
-            if not self.handle(line):
+    def ponder(self):
+        def stop():
+            with self.arrived:
+                while self.pending and self.pending[0] is not None and self.pending[0].split()[:1] == ["isready"]:
+                    self.pending.popleft()
+                    say("readyok")
+                if self.pending and self.pending[0] is not None and self.pending[0].split()[:1] == ["stop"]:
+                    self.pending.popleft()
+                return bool(self.pending)
+
+        playouts, _ = self.engine.ponder(self.evaluate, stop, self.max_visits, self.batch)
+        if playouts:
+            say(f"log pondered {playouts} playouts")
+
+    def read_input(self, stream):
+        for line in stream:
+            with self.arrived:
+                self.pending.append(line)
+                self.arrived.notify()
+        with self.arrived:
+            self.pending.append(None)
+            self.arrived.notify()
+
+    def run(self, stream=None):
+        threading.Thread(target=self.read_input, args=(stream or sys.stdin,), daemon=True).start()
+        while True:
+            with self.arrived:
+                while not self.pending:
+                    self.arrived.wait()
+                line = self.pending.popleft()
+            if line is None or not self.handle(line):
                 return
 
     def handle(self, line):
@@ -212,7 +251,9 @@ class Aei:
                 elif cmd == "makemove":
                     self.engine.make_move(" ".join(args))
                 elif cmd == "go":
-                    if not (args and args[0] == "ponder"):
+                    if args and args[0] == "ponder":
+                        self.ponder()
+                    else:
                         self.go()
                 elif cmd == "stop":
                     pass
