@@ -44,9 +44,13 @@ DEFAULTS = {
         "dense_from": 1e16,
         "dense_factor": 1.05,
         # Above 0, self-play and the saved nets use an exponential moving
-        # average of the weights with this decay per training step; the
-        # optimizer still trains the raw weights. 0 means off.
-        "ema": 0.0,
+        # average of the weights with this decay per training step (0.9998
+        # is ~8 generations at b6c64); the optimizer still trains the raw
+        # weights. 0 means off. At a constant learning rate, neighbouring
+        # late nets without it differed by up to ~200 Elo; with it, they
+        # differed only by match noise, and were stronger (experiment E13).
+        # A run whose config.json predates this key keeps it off.
+        "ema": 0.9998,
         # Sample by surprise weight (KataGo) and mirror half the samples.
         "surprise": True,
         "mirror": True,
