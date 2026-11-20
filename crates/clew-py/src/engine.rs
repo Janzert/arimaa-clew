@@ -118,6 +118,13 @@ impl Engine {
         self.player.whole_setup = on;
     }
 
+    /// Stop a timed whole-turn search once the turn can't change in this
+    /// share of the playouts its time allows (`Player::early_stop`; 0,
+    /// the default, is off).
+    fn set_early_stop(&mut self, share: f64) {
+        self.player.early_stop = share;
+    }
+
     /// AEI's `setposition`: side `g` or `s` and a short board (`[...]`).
     fn set_position(&mut self, side: &str, board: &str) -> PyResult<()> {
         self.player.set_position(side, board).map_err(err)

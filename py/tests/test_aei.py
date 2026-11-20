@@ -148,6 +148,23 @@ def test_turn_time_follows_tcmax_tcpercent_and_the_hard_limit(capsys):
     assert close(at(tcmove=60.0, tcpercent=0.0), 60.0 - 3.0)
     assert close(at(tcmove=10.0, greserve=300.0, tcturntime=12.0, moveused=5.0), 12.0 - 5.0 - 1.3)
     assert close(at(tcmove=2.0, greserve=30.0, tcturntime=10.0), 1.7 + 1.5 - 0.3)
+    a.time_factor = 2.0
+    assert close(at(tcmove=20.0, greserve=60.0), (17.0 + 3.0) * 2.0 - 0.3), "the time factor"
+    assert close(at(tcmove=20.0, greserve=60.0, tcturntime=30.0), 25.5 - 0.3), "within the limits"
+    a.time_factor = 5.0
+    assert close(at(tcmove=20.0, greserve=60.0), 80.0 - 2.3)
+
+
+def test_early_stop_and_time_factor_are_options(capsys):
+    a = Aei("uniform", "cpu", visits=0, setup_visits=8)
+    a.engine.new_game()
+    a.tc.update(tcmove=20.0, greserve=60.0)
+    a.time_factor = 3.0
+    assert abs(a.turn_seconds() - (17.0 + 3.0 - 0.3)) < 1e-9, "not in a setup"
+    import io
+
+    a.run(io.StringIO("setoption name time_factor value 2\nsetoption name early_stop value 0.5\nquit\n"))
+    assert a.time_factor == 2.0
 
 
 def after_setups(capsys, a):

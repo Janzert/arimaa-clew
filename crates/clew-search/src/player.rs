@@ -73,6 +73,14 @@ pub struct Player {
     /// The same for a setup: one search of `setup_visits` playouts for the
     /// whole setup instead of that many a placement. On by default.
     pub whole_setup: bool,
+    /// Stopping a timed whole-turn search early (Baier and Winands'
+    /// STOP): once no decision of the turn to play could change in the
+    /// playouts this share of those the time left allows, the search
+    /// stops. A decision's share of what's to come is taken as its share
+    /// of the root's visits so far. 1 stops only when nothing could change;
+    /// less stops sooner, and may change the turn played. 0, the default,
+    /// is off. Setups always search to their time.
+    pub early_stop: f64,
     /// Search single steps (for nets trained that way, experiment E3).
     single: bool,
     /// Give the net the rules-derived features (experiment E10).
@@ -97,6 +105,7 @@ impl Player {
             setup_temp: 0.3,
             whole_turn: true,
             whole_setup: true,
+            early_stop: 0.0,
             single: false,
             features: false,
             input: Vec::new(),
@@ -239,7 +248,8 @@ impl Player {
                     Control::Continue
                 }
             };
-            return self.analyse(net, budget, setup_visits, batch, &mut control, &mut |_| {});
+            let early = (!setup && seconds > 0.0 && self.early_stop > 0.0).then_some(seconds);
+            return self.analyse_by(net, budget, setup_visits, batch, early, &mut control, &mut |_| {});
         }
         let (start, reps) = self.clew_state();
         let start = start.with_single(self.single);
@@ -426,6 +436,22 @@ impl Player {
         control: &mut dyn FnMut() -> Control,
         report: &mut dyn FnMut(&Analysis),
     ) -> Result<TurnResult, String> {
+        self.analyse_by(net, max_visits, setup_visits, batch, None, control, report)
+    }
+
+    /// [`Player::analyse`], also stopping early ([`Player::early_stop`])
+    /// when `early` gives the search's time in seconds.
+    #[allow(clippy::too_many_arguments)]
+    fn analyse_by(
+        &mut self,
+        net: &mut (impl Evaluator + ?Sized),
+        max_visits: u32,
+        setup_visits: u32,
+        batch: u32,
+        early: Option<f64>,
+        control: &mut dyn FnMut() -> Control,
+        report: &mut dyn FnMut(&Analysis),
+    ) -> Result<TurnResult, String> {
         let t0 = Instant::now();
         if self.in_setup() && !self.whole_setup {
             let r = self.search_turn(net, setup_visits.max(1), 0.0, setup_visits.max(1), batch)?;
@@ -464,6 +490,17 @@ impl Player {
                 Control::Stop if prepared => break,
                 Control::Report if prepared => report(&self.analysis(&start, &reps, total, evals, t0)),
                 _ => {}
+            }
+            if let Some(seconds) = early {
+                let elapsed = t0.elapsed().as_secs_f64();
+                // The rate needs a little search to go on.
+                if prepared && elapsed >= EARLY_STOP_AFTER && total >= batch.max(1) as u64 {
+                    let by_time = total as f64 / elapsed * (seconds - elapsed).max(0.0);
+                    let left = by_time.min(max_visits as f64 - total as f64);
+                    if self.turn_settled(&start, &reps, self.early_stop * left) {
+                        break;
+                    }
+                }
             }
             let want =
                 if prepared { (max_visits as u64 - total).clamp(1, batch.max(1) as u64) as usize } else { 1 };
@@ -522,6 +559,38 @@ impl Player {
         }
         report(&a);
         Ok(TurnResult { notation, value: a.value, playouts: total, evals, reused })
+    }
+
+    /// Whether the turn the search would play now stays the same through
+    /// `left` more playouts from the root: at each decision of the turn
+    /// along the most visited path, the best edge leads the next by more
+    /// than the decision's share (its visits over the root's) of `left`.
+    fn turn_settled(&self, start: &State, reps: &HashMap<u64, u32>, left: f64) -> bool {
+        let root_n = self.tree.root_node().n.max(1) as f64;
+        let mut id = self.tree.root;
+        let mut state = *start;
+        let mut seen = HashSet::new();
+        while seen.insert(id) {
+            let node = &self.tree.nodes[id as usize];
+            if node.edges.len() > 1 {
+                let Some(best) = self.tree.best_edge(id) else { return true };
+                let lead = node.edges[best].n as f64;
+                let next = node.edges.iter().enumerate().filter(|&(i, _)| i != best).map(|(_, e)| e.n).max();
+                let gap = lead - next.unwrap_or(0) as f64;
+                if gap <= left * node.n as f64 / root_n {
+                    return false;
+                }
+            }
+            let Some(best) = self.tree.best_edge(id) else { return true };
+            let edge = &node.edges[best];
+            let Some(next) = state.play(edge.action, reps) else { return true };
+            if next.side != start.side || next.is_terminal() || edge.child == NONE {
+                return true;
+            }
+            state = next;
+            id = edge.child;
+        }
+        true
     }
 
     /// What the analysis knows: the root's value and its principal
@@ -585,6 +654,9 @@ impl Player {
 /// Playouts a decision gets when a turn is finished in a hurry: after
 /// `stop` in play, and for the decisions an analysis left unsearched.
 pub const FINISH_VISITS: u32 = 32;
+
+/// Seconds a search runs before [`Player::early_stop`] trusts its rate.
+const EARLY_STOP_AFTER: f64 = 0.1;
 
 /// The longest PV reported, in steps.
 const MAX_PV_STEPS: usize = 64;
@@ -681,6 +753,30 @@ mod tests {
             logits.clear();
             for _ in 0..n {
                 logits.extend((0..NUM_ACTIONS).map(|k| -0.5 * k as f32));
+            }
+            values.clear();
+            values.resize(n, 0.0);
+            Ok(())
+        }
+    }
+
+    /// A net sure of its move, a millisecond a call.
+    struct SlowSure;
+
+    impl Evaluator for SlowSure {
+        fn evaluate(
+            &mut self,
+            _input: &[f32],
+            n: usize,
+            _planes: usize,
+            logits: &mut Vec<f32>,
+            values: &mut Vec<f32>,
+            _turns: &mut Vec<f32>,
+        ) -> Result<(), String> {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            logits.clear();
+            for _ in 0..n {
+                logits.extend((0..NUM_ACTIONS).map(|k| -4.0 * k as f32));
             }
             values.clear();
             values.resize(n, 0.0);
@@ -838,6 +934,52 @@ mod tests {
             assert!(r.playouts > 0);
             s.make_move(&r.notation).unwrap();
         }
+    }
+
+    #[test]
+    fn early_stop_ends_a_settled_turn_sooner() {
+        let timed = |early_stop: f64| {
+            let mut p = opened();
+            p.early_stop = early_stop;
+            let t0 = Instant::now();
+            let r = p.search_turn(&mut SlowSure, u32::MAX, 2.0, 64, 8).unwrap();
+            (t0.elapsed().as_secs_f64(), r.notation)
+        };
+        let (full, turn) = timed(0.0);
+        assert!(full > 1.9, "off, the search runs to its time: {full:.2} s");
+        // At 1 a lead can't pass the visits so far, so even a sure turn
+        // settles only about halfway through its time.
+        let (early, early_turn) = timed(1.0);
+        assert!(early < 1.4, "a sure net's turn settles early: {early:.2} s");
+        assert_eq!(early_turn, turn);
+        let (sooner, sooner_turn) = timed(0.25);
+        assert!(sooner < 0.8 && sooner < early, "a smaller share stops sooner: {sooner:.2} s");
+        assert_eq!(sooner_turn, turn);
+    }
+
+    #[test]
+    fn early_stop_waits_while_the_turn_is_open() {
+        // A flat net leaves every decision close, so the search runs to
+        // (nearly) its time.
+        let mut p = opened();
+        p.early_stop = 1.0;
+        let t0 = Instant::now();
+        p.search_turn(&mut Slow, u32::MAX, 0.6, 64, 8).unwrap();
+        let secs = t0.elapsed().as_secs_f64();
+        assert!(secs > 0.45, "{secs:.2} s");
+    }
+
+    #[test]
+    fn early_stop_leaves_setups_and_untimed_turns_alone() {
+        let mut s = Player::new(3);
+        s.early_stop = 1.0;
+        let t0 = Instant::now();
+        s.search_turn(&mut SlowSure, 1_000_000, 0.5, 1_000_000, 8).unwrap();
+        assert!(t0.elapsed().as_secs_f64() > 0.45, "a setup searches to its time");
+        let mut p = opened();
+        p.early_stop = 1.0;
+        let r = p.search_turn(&mut SlowSure, 300, 0.0, 64, 8).unwrap();
+        assert!(r.playouts >= 300, "by visits alone it runs them all: {}", r.playouts);
     }
 
     #[test]
