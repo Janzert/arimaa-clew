@@ -241,3 +241,12 @@ def test_ema_moves_weights_and_batch_norm_stats_toward_the_model():
             assert torch.allclose(e, 0.75 * b + 0.25 * m, atol=1e-6), k
         else:
             assert torch.equal(e, m), k
+
+
+def test_ema_decay_warms_up_to_its_limit():
+    from clew.train import ema_decay
+
+    assert ema_decay(0.9998, 0, 10) == 0.1
+    assert abs(ema_decay(0.9998, 1000, 10) - 1001 / 1010) < 1e-12
+    assert ema_decay(0.9998, 10**6, 10) == 0.9998
+    assert ema_decay(0.9998, 0, 0) == 0.9998

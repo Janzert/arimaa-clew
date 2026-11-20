@@ -25,7 +25,7 @@ from . import FEATURE_PLANES, NUM_ACTIONS, NUM_PLANES, NUM_PLANES_SINGLE, SelfPl
 PASS_INDEX = NUM_ACTIONS - 1
 from .data import FIELDS, Window, _concat, make_batch, save_shard
 from .model import GraphedInference, Net, NetConfig, count_flops
-from .train import LossWeights, ema_update, make_optimizer, train_step
+from .train import LossWeights, ema_decay, ema_update, make_optimizer, train_step
 
 DEFAULTS = {
     "net": NetConfig().to_dict(),
@@ -51,6 +51,12 @@ DEFAULTS = {
         # differed only by match noise, and were stronger (experiment E13).
         # A run whose config.json predates this key keeps it off.
         "ema": 0.9998,
+        # Early in a run the decay is min(ema, (1 + t) / (ema_warmup + t))
+        # at training step t, so the EMA averages over about the last
+        # ninth of training instead of lagging a fast-changing net by ~8
+        # generations; it reaches 0.9998 after ~45,000 steps (~70
+        # generations at b6c64). 0 means the full decay from the start.
+        "ema_warmup": 10,
         # Sample by surprise weight (KataGo) and mirror half the samples.
         "surprise": True,
         "mirror": True,
@@ -209,13 +215,14 @@ def main(argv=None):
                 g["lr"] = tc["lr"]
     # The net that plays self-play and is saved: the EMA if there is one.
     decay = tc.get("ema", 0.0)
+    warmup = tc.get("ema_warmup", 0)
     ema = None
     if decay:
         ema = copy.deepcopy(model)
         if os.path.exists(state_path) and saved.get("ema"):
             ema.load_state_dict(saved["ema"])
         else:
-            log(f"EMA of the weights (decay {decay}) starts from the current weights")
+            log(f"EMA of the weights (decay {decay}, warmup {warmup}) starts from the current weights")
         ema.requires_grad_(False)
     play = ema if ema is not None else model
     log(f"net {cfg['net']}: {infer_flops / 1e6:.1f} MFLOP per evaluation, {train_flops / 1e6:.1f} per training forward")
@@ -247,12 +254,13 @@ def main(argv=None):
         if st["samples"] >= tc["min_samples"]:
             window.load(st["samples"], tc.get("surprise", True))
             steps = max(1, int(n * tc["reuse"] / tc["batch"]))
-            for _ in range(steps):
+            step0 = st["train_samples"] // tc["batch"]
+            for i in range(steps):
                 batch = make_batch(window, tc["batch"], rng, device, tc["q_mix"], single, tc.get("mirror", True),
                                    features)
                 _, terms = train_step(model, opt, batch, weights)
                 if ema is not None:
-                    ema_update(ema, model, decay)
+                    ema_update(ema, model, ema_decay(decay, step0 + i, warmup))
                 for k, v in terms.items():
                     terms_avg[k] = terms_avg.get(k, 0.0) + v / steps
             st["train_samples"] += steps * tc["batch"]

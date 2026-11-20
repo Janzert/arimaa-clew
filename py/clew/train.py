@@ -63,6 +63,17 @@ def make_optimizer(model, lr, weight_decay=3e-5, momentum=0.9):
     )
 
 
+def ema_decay(decay, step, warmup):
+    """The EMA's decay at training step ``step`` (0-based, counted over
+    the whole run): ``min(decay, (1 + step) / (warmup + step))``. Early
+    in a run this averages over roughly the last 1/(warmup - 1) of the
+    steps so far instead of a fixed span, so the EMA doesn't lag a net
+    that is still changing fast. ``warmup`` 0 gives ``decay`` always."""
+    if warmup <= 0:
+        return decay
+    return min(decay, (1.0 + step) / (warmup + step))
+
+
 @torch.no_grad()
 def ema_update(ema, model, decay):
     """Move ``ema``'s weights and batch-norm statistics toward ``model``'s:

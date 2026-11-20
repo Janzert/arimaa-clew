@@ -67,7 +67,11 @@ FLOPs lost to the one at 9.1e17 by 191 Elo.
 
 Since E13, runs train with an exponential moving average of the
 weights by default (`ema` 0.9998 a training step), which plays
-self-play and is what gets saved. Extending r009 from 1e18 to 1.05e18,
+self-play and is what gets saved. Early in a run the decay warms up
+(`ema_warmup`), so the EMA averages over about the last ninth of the
+training so far and reaches 0.9998 only after ~70 generations at
+b6c64; E13 tested the EMA only late in a run, where the warm-up is
+long over. Extending r009 from 1e18 to 1.05e18,
 the EMA's nets differed from each other only by match noise, and they
 were the strongest: +117 against the 9.1e17 net over ten nets, against
 +17 at the constant rate without it and +83 with the rate dropped to
