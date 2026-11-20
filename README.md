@@ -86,7 +86,14 @@ nonzero `visits` caps a turn's playouts; the time control can still stop
 it sooner. Setups search `setup_visits` (16,384) at most, also stopping
 at the move's time, which is at least AEI's `tcsetup` (arimaa.com's
 minute; controllers send it) or the `setup_minimum` option, if that's
-more, for controllers that don't. `engine.json` lists the options with descriptions.
+more, for controllers that don't. `engine.json` lists the options with
+descriptions.
+
+`go ponder` searches through the opponent's turn until its `makemove`
+(or any other command), so the next turn's search starts with what it
+found. It sends no `bestmove`, as Sharp's doesn't. pyrimaa's gameroom
+ponders by default, and howdah-tourney does for an engine with
+`ponder = true`.
 
 ## Releases
 

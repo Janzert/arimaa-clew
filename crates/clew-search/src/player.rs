@@ -48,6 +48,9 @@ pub struct TurnResult {
     pub playouts: u64,
     /// Positions sent to the network.
     pub evals: u64,
+    /// Playouts the turn's root already had when the search began, from
+    /// earlier searches and pondering.
+    pub reused: u32,
 }
 
 /// A root edge after a search: action, visits, prior, and value from the
@@ -250,6 +253,7 @@ impl Player {
         let mut total = 0u64;
         let mut evals = 0u64;
         let mut stopped = false;
+        let mut reused = 0;
         while state.side == start.side && !state.is_terminal() {
             let legal = state.legal_actions(&reps);
             if legal.is_empty() {
@@ -276,6 +280,9 @@ impl Player {
                 None
             };
             self.tree.set_root(state, &reps, self.cfg.max_nodes);
+            if actions.is_empty() {
+                reused = self.tree.root_node().n;
+            }
             let mut done = 0u32;
             let mut prepared = false;
             loop {
@@ -319,6 +326,7 @@ impl Player {
             value: first_q.unwrap_or(0.0),
             playouts: total,
             evals,
+            reused,
         })
     }
 
@@ -357,6 +365,47 @@ impl Player {
         }
         self.tree.expand_gathered(reps, &self.logits, &self.values, &self.turns);
         Ok((finished + k as u32, k as u32))
+    }
+
+    /// Pondering: searches the position, the opponent to move, until
+    /// `stop` says to or `max_visits` playouts, and plays nothing. The
+    /// search graph keeps what it found, so the next turn's search starts
+    /// from the positions the opponent's likely moves lead to. Nothing
+    /// to do in a setup (a setup's search starts afresh) or at the end.
+    /// Returns the playouts and network evaluations.
+    pub fn ponder(
+        &mut self,
+        net: &mut (impl Evaluator + ?Sized),
+        max_visits: u32,
+        batch: u32,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<(u64, u64), String> {
+        let (start, reps) = self.clew_state();
+        let start = start.with_single(self.single);
+        if self.in_setup() || start.is_terminal() {
+            return Ok((0, 0));
+        }
+        self.tree.set_root(start, &reps, self.cfg.max_nodes);
+        let (mut total, mut evals) = (0u64, 0u64);
+        let mut prepared = false;
+        loop {
+            if !prepared && self.tree.root_node().evaluated {
+                self.tree.prepare_root(&self.cfg, false, &mut self.rng);
+                prepared = true;
+            }
+            if prepared && (self.tree.root_node().terminal.is_some() || total >= max_visits as u64) {
+                break;
+            }
+            if stop() {
+                break;
+            }
+            let want =
+                if prepared { (max_visits as u64 - total).clamp(1, batch.max(1) as u64) as usize } else { 1 };
+            let (playouts, evaluated) = self.round(net, &reps, start.turn, want)?;
+            total += playouts as u64;
+            evals += evaluated as u64;
+        }
+        Ok((total, evals))
     }
 
     /// Analysis: searches the position (not a decision at a time) until
@@ -399,6 +448,7 @@ impl Player {
             return Err("the game is over".into());
         }
         self.tree.set_root(start, &reps, self.cfg.max_nodes);
+        let reused = self.tree.root_node().n;
         let mut total = 0u64;
         let mut evals = 0u64;
         let mut prepared = false;
@@ -471,7 +521,7 @@ impl Player {
             a.pv = vec![notation.clone()];
         }
         report(&a);
-        Ok(TurnResult { notation, value: a.value, playouts: total, evals })
+        Ok(TurnResult { notation, value: a.value, playouts: total, evals, reused })
     }
 
     /// What the analysis knows: the root's value and its principal
@@ -611,6 +661,30 @@ mod tests {
         ) -> Result<(), String> {
             std::thread::sleep(std::time::Duration::from_millis(1));
             Flat.evaluate(input, n, planes, logits, values, turns)
+        }
+    }
+
+    /// A confident net: its policy strongly prefers lower action indices,
+    /// so a search concentrates on a few lines, as a trained net's does.
+    struct Peaked;
+
+    impl Evaluator for Peaked {
+        fn evaluate(
+            &mut self,
+            _input: &[f32],
+            n: usize,
+            _planes: usize,
+            logits: &mut Vec<f32>,
+            values: &mut Vec<f32>,
+            _turns: &mut Vec<f32>,
+        ) -> Result<(), String> {
+            logits.clear();
+            for _ in 0..n {
+                logits.extend((0..NUM_ACTIONS).map(|k| -0.5 * k as f32));
+            }
+            values.clear();
+            values.resize(n, 0.0);
+            Ok(())
         }
     }
 
@@ -764,5 +838,49 @@ mod tests {
             assert!(r.playouts > 0);
             s.make_move(&r.notation).unwrap();
         }
+    }
+
+    #[test]
+    fn pondering_grows_the_next_turns_search() {
+        // After gold's move, gold ponders silver's turn. Silver then plays
+        // its most visited turn, and gold's next turn starts with more
+        // playouts under its root than without the ponder. (With a flat
+        // policy the ponder spreads over thousands of turns, and the one
+        // played gets almost nothing: it pays only when the net's
+        // guesses about the opponent are good.)
+        let gold_root = |ponder: bool, silver: Option<&str>| {
+            let mut p = opened();
+            let r = p.search_turn(&mut Peaked, 200, 0.0, 64, 8).unwrap();
+            p.make_move(&r.notation).unwrap();
+            if ponder {
+                let mut rounds = 0;
+                let (playouts, _) = p
+                    .ponder(&mut Peaked, u32::MAX, 8, &mut || {
+                        rounds += 1;
+                        rounds > 300
+                    })
+                    .unwrap();
+                // About a batch a round (collisions make some smaller).
+                assert!(playouts >= 300 * 6, "{playouts}");
+            }
+            let silver = match silver {
+                Some(s) => s.to_string(),
+                None => {
+                    p.analyse(&mut Peaked, 1, 64, 8, &mut || Control::Continue, &mut |_| {}).unwrap().notation
+                }
+            };
+            p.make_move(&silver).unwrap();
+            let (start, reps) = p.clew_state();
+            p.tree.set_root(start.with_single(p.single), &reps, p.cfg.max_nodes);
+            (p.tree.root_node().n, silver)
+        };
+        let (pondered, silver) = gold_root(true, None);
+        let (cold, _) = gold_root(false, Some(&silver));
+        assert!(pondered > cold + 100, "{pondered} playouts pondered, {cold} without");
+        // Stops at once when asked, and does nothing in a setup.
+        let mut p = opened();
+        assert_eq!(p.ponder(&mut Flat, u32::MAX, 8, &mut || true).unwrap().0, 0);
+        let mut s = Player::new(3);
+        assert_eq!(s.ponder(&mut Flat, u32::MAX, 8, &mut || false).unwrap(), (0, 0));
     }
 }

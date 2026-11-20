@@ -32,6 +32,11 @@
 //! (later turns after `g`/`s`) twice a second, and answers `stop` with
 //! the PV's first turn. `stop` during play moves now.
 //!
+//! `go ponder` searches the opponent's turn until the next command (its
+//! `makemove`, a `stop`, anything but `isready`), with no `bestmove`, so
+//! the next turn's search starts with what it found. Controllers that
+//! never send it lose nothing.
+//!
 //! Scores: `info winrate` is the mover's chance of winning, (value + 1) / 2,
 //! and `info score` the same chance in centi-rabbits, 300 ln(p / (1 − p))
 //! (Howdah's eval bar's scale, where a rabbit up is about 58%), with p kept
@@ -199,6 +204,35 @@ impl Input {
         }
     }
 
+    /// Reads what came in during a ponder: true when it should stop,
+    /// which any command but `isready` does. A `stop` ends it with no
+    /// reply (a ponder has no move to give); other commands are kept for
+    /// after it.
+    fn poll_ponder(&mut self) -> bool {
+        loop {
+            match self.lines.try_recv() {
+                Ok(line) => match line.split_whitespace().next() {
+                    Some("isready") => say("readyok"),
+                    None => {}
+                    Some("stop") => return true,
+                    Some("quit") => {
+                        self.quit = true;
+                        return true;
+                    }
+                    _ => {
+                        self.queued.push_back(line);
+                        return true;
+                    }
+                },
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => {
+                    self.quit = true;
+                    return true;
+                }
+            }
+        }
+    }
+
     /// Reads what came in during a search: true when it should stop.
     fn poll(&mut self) -> bool {
         let mut stop = false;
@@ -259,12 +293,32 @@ impl Aei {
         let secs = t0.elapsed().as_secs_f64();
         say_value(r.value);
         say(&format!(
-            "log playouts {}, value {:+.3}, {:.0} evals/s",
+            "log playouts {} (root had {}), value {:+.3}, {:.0} evals/s",
             r.playouts,
+            r.reused,
             r.value,
             r.evals as f64 / secs.max(1e-9)
         ));
         say(&format!("bestmove {}", r.notation));
+        Ok(())
+    }
+
+    /// `go ponder`: searches the opponent's turn until the next command
+    /// (usually the opponent's `makemove`, or `stop`), sending no
+    /// `bestmove`, as Sharp does. What it found stays in the search graph
+    /// for the next turn. Nothing to do in a setup.
+    fn ponder(&mut self) -> Result<(), String> {
+        let t0 = Instant::now();
+        let input = &mut self.input;
+        let (playouts, evals) =
+            self.player.ponder(&mut *self.net, self.max_visits, self.batch, &mut || input.poll_ponder())?;
+        if playouts > 0 {
+            let secs = t0.elapsed().as_secs_f64();
+            say(&format!(
+                "log pondered {playouts} playouts in {secs:.1} s, {:.0} evals/s",
+                evals as f64 / secs.max(1e-9)
+            ));
+        }
         Ok(())
     }
 
@@ -360,7 +414,9 @@ impl Aei {
             }
             "makemove" => self.player.make_move(&args.join(" "))?,
             "go" => {
-                if args.first() != Some(&"ponder") {
+                if args.first() == Some(&"ponder") {
+                    self.ponder()?;
+                } else {
                     self.go()?;
                 }
             }
