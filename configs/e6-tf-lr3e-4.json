@@ -1,6 +1,27 @@
 {
-  "_comment": "E6 arm: e6-tf (5 encoder layers of 96, smolgen 64) with AdamW at 3e-4 instead of 1e-3. At 1e-3 the transformer's value head memorized its replay window early in the run (loss on its training shards 0.08-0.15 against 0.32-0.34 on its next shard); at 3e-4 a replay proxy showed no more overfitting than the default net's. The EMA is off, as in r009.",
-  "net": {"blocks": 5, "channels": 96, "block": "tf", "heads": 4, "ffn_mult": 2, "smolgen": 64},
-  "selfplay": {"games": 768, "full_visits": 200, "fast_visits": 40, "turn_cap": 300, "max_nodes": 3000},
-  "train": {"shard_samples": 20000, "min_samples": 20000, "lr": 0.0003, "optimizer": "adamw", "reuse": 8.0, "ema": 0.0}
+  "_comment": "E6 arm: e6-tf (5 encoder layers of 96, smolgen 64) with AdamW at 3e-4 instead of 1e-3. At 1e-3 the transformer's value head memorized its replay window early in the run (loss on its training shards 0.08-0.15 against 0.32-0.34 on its next shard); at 3e-4 a replay proxy showed no more overfitting than the default net's. The EMA is off, as in r009. The value head starts at zero (zero_value_init): fresh, the transformer valued positions at about -0.1 for the side to move, which pushed first-generation targets to pass 80% of the time.",
+  "net": {
+    "blocks": 5,
+    "channels": 96,
+    "block": "tf",
+    "heads": 4,
+    "ffn_mult": 2,
+    "smolgen": 64,
+    "zero_value_init": true
+  },
+  "selfplay": {
+    "games": 768,
+    "full_visits": 200,
+    "fast_visits": 40,
+    "turn_cap": 300,
+    "max_nodes": 3000
+  },
+  "train": {
+    "shard_samples": 20000,
+    "min_samples": 20000,
+    "lr": 0.0003,
+    "optimizer": "adamw",
+    "reuse": 8.0,
+    "ema": 0.0
+  }
 }
