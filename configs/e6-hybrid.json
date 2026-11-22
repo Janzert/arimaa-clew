@@ -1,0 +1,6 @@
+{
+  "_comment": "E6 arm: a hybrid, one 3x3 residual block of 96 as a stem, then 3 encoder layers of 96 (no smolgen): 63 MFLOP an evaluation against the default net's 64. AdamW at 3e-4. The EMA is off, as in r009.",
+  "net": {"blocks": 3, "channels": 96, "block": "tf", "heads": 4, "ffn_mult": 2, "stem_blocks": 1},
+  "selfplay": {"games": 768, "full_visits": 200, "fast_visits": 40, "turn_cap": 300, "max_nodes": 3000},
+  "train": {"shard_samples": 20000, "min_samples": 20000, "lr": 0.0003, "optimizer": "adamw", "reuse": 8.0, "ema": 0.0}
+}
