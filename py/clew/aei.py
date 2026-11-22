@@ -29,7 +29,9 @@ that don't send ``tcsetup``. A setup stops at its time too, or at
 move's search once its turn couldn't change in that share of the
 playouts its time allows (1 only when it can't change at all), and
 ``time_factor`` (1 by default) multiplies a move's planned time, to spend
-what that saves; the turn's limits still hold.
+what that saves; the turn's limits still hold. ``reserve_share`` (0.05
+by default) is the share of the reserve a move plans to spend (before
+``time_factor``). Setups keep both at their defaults.
 With visits 0 and no time control, a turn gets ``FALLBACK_VISITS``. Searches stop at their own deadline;
 ``stop`` is accepted and ignored.
 
@@ -68,6 +70,9 @@ TIME_OPTIONS = {
 # A decision's playouts when searching by time, at most (memory, not time).
 MAX_VISITS = 8_000_000
 FALLBACK_VISITS = 3200
+# The share of the reserve a move plans to spend, unless ``reserve_share``
+# says otherwise (as in clew-engine).
+RESERVE_SHARE = 0.05
 
 
 def say(line):
@@ -111,6 +116,7 @@ class Aei:
         self.batch = 32
         self.setup_minimum = 0.0
         self.time_factor = 1.0
+        self.reserve_share = RESERVE_SHARE
         self.tc = {}
         self.evals = 0
         # Lines read but not yet handled (None at the end of input), so a
@@ -145,8 +151,9 @@ class Aei:
     def turn_seconds(self):
         """Time for this turn from the time control, or 0 for none.
 
-        The plan is 85% of the move time and 5% of the reserve, times
-        ``time_factor`` out of a setup (setups don't stop early). Less of the
+        The plan is 85% of the move time and ``reserve_share`` of the
+        reserve (5% by default), times ``time_factor``, both at their
+        defaults in a setup (setups don't stop early). Less of the
         move time is held back as ``tcpercent`` falls, since only that share
         of what's left is banked: at 0 the plan is all of it. A time control
         with no time a move (reserve only, such as 0s/40s) still gets its
@@ -165,8 +172,11 @@ class Aei:
         banked = min(max(self.tc.get("tcpercent", 100.0) / 100.0, 0.0), 1.0)
         move = max(move_time, setup)
         used = self.tc.get("moveused", 0.0)
-        factor = 1.0 if self.engine.in_setup() else self.time_factor
-        budget = (move * (1.0 - 0.15 * banked) + reserve * 0.05) * factor - used
+        if self.engine.in_setup():
+            factor, share = 1.0, RESERVE_SHARE
+        else:
+            factor, share = self.time_factor, self.reserve_share
+        budget = (move * (1.0 - 0.15 * banked) + reserve * share) * factor - used
         turntime = self.tc.get("tcturntime", 0.0)
         if turntime > 0:
             budget = min(budget, max(turntime, setup) * 0.85)
@@ -282,6 +292,8 @@ class Aei:
                         self.engine.set_early_stop(float(value))
                     elif name == "time_factor":
                         self.time_factor = float(value)
+                    elif name == "reserve_share":
+                        self.reserve_share = float(value)
                     elif name in TIME_OPTIONS:
                         self.tc[name] = float(value or 0)
                 elif cmd == "makemove":

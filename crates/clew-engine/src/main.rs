@@ -26,7 +26,9 @@
 //! its turn couldn't change in that share of the playouts its time
 //! allows (1 only when it can't change at all), and `time_factor` (1 by
 //! default) multiplies a move's planned time, to spend what that saves;
-//! the turn's limits still hold. Only the defaults of `visits` and `setup_visits`
+//! the turn's limits still hold. `reserve_share` (0.05 by default) is the
+//! share of the reserve a move plans to spend (before `time_factor`).
+//! Setups keep both at their defaults. Only the defaults of `visits` and `setup_visits`
 //! differ from Python's (1600 and 65536 there).
 //!
 //! With `visits` 0 and no time control, `go` analyses (this engine only,
@@ -189,6 +191,9 @@ struct Aei {
     /// What a move's planned time is multiplied by (`time_factor`, 1 by
     /// default), to spend what `early_stop` saves.
     time_factor: f64,
+    /// The share of the reserve a move plans to spend (`reserve_share`,
+    /// 0.05 by default).
+    reserve_share: f64,
     tc: HashMap<String, f64>,
     input: Input,
 }
@@ -277,8 +282,9 @@ impl Aei {
         let in_setup = self.player.in_setup();
         let setup = if in_setup { setup_minimum(&self.tc, self.setup_minimum) } else { 0.0 };
         // Setups don't stop early, so they have nothing to spend more on.
-        let factor = if in_setup { 1.0 } else { self.time_factor };
-        turn_seconds(&self.tc, self.player.side_to_move(), setup, factor)
+        let (factor, share) =
+            if in_setup { (1.0, RESERVE_SHARE) } else { (self.time_factor, self.reserve_share) };
+        turn_seconds(&self.tc, self.player.side_to_move(), setup, factor, share)
     }
 
     fn go(&mut self) -> Result<(), String> {
@@ -415,6 +421,10 @@ impl Aei {
                         self.time_factor =
                             value.parse().map_err(|_| format!("{name}: not a number: {value}"))?;
                     }
+                    "reserve_share" => {
+                        self.reserve_share =
+                            value.parse().map_err(|_| format!("{name}: not a number: {value}"))?;
+                    }
                     "whole_setup" => self.player.whole_setup = boolean(name, value)?,
                     "turns_slope" => {
                         self.player.cfg.turns_slope =
@@ -453,18 +463,22 @@ fn setup_minimum(tc: &HashMap<String, f64>, option: f64) -> f64 {
     tc.get("tcsetup").copied().unwrap_or(0.0).max(option)
 }
 
+/// The share of the reserve a move plans to spend, unless
+/// `reserve_share` says otherwise.
+const RESERVE_SHARE: f64 = 0.05;
+
 /// A turn's time from the time-control options `tc`, for `side` (`g` or
 /// `s`), with `setup_minimum` the least move time this turn gets (0
 /// unless it's a setup), or 0 with no time control.
 ///
-/// The plan is 85% of the move time and 5% of the reserve, times
-/// `factor`. Less of the
+/// The plan is 85% of the move time and `share` of the reserve (5%,
+/// `RESERVE_SHARE`, by default), times `factor`. Less of the
 /// move time is held back as `tcpercent` falls, since only that share of
 /// what's left is banked: at 0 the plan is all of it. Out of a setup,
 /// when what's left would overflow `tcmax`, the turn uses at least enough
 /// that it doesn't. The turn never goes past the most it can take
 /// (move time and reserve, and the turn limit), less a margin for lag.
-fn turn_seconds(tc: &HashMap<String, f64>, side: &str, setup_minimum: f64, factor: f64) -> f64 {
+fn turn_seconds(tc: &HashMap<String, f64>, side: &str, setup_minimum: f64, factor: f64, share: f64) -> f64 {
     let get = |k: &str| tc.get(k).copied();
     let move_time = get("tcmove").unwrap_or(0.0);
     let reserve = get(if side == "g" { "greserve" } else { "sreserve" }).or(get("tcreserve")).unwrap_or(0.0);
@@ -474,7 +488,7 @@ fn turn_seconds(tc: &HashMap<String, f64>, side: &str, setup_minimum: f64, facto
     let banked = (get("tcpercent").unwrap_or(100.0) / 100.0).clamp(0.0, 1.0);
     let mv = move_time.max(setup_minimum);
     let used = get("moveused").unwrap_or(0.0);
-    let mut budget = (mv * (1.0 - 0.15 * banked) + reserve * 0.05) * factor - used;
+    let mut budget = (mv * (1.0 - 0.15 * banked) + reserve * share) * factor - used;
     let turntime = get("tcturntime").unwrap_or(0.0);
     if turntime > 0.0 {
         budget = budget.min(turntime.max(setup_minimum) * 0.85);
@@ -582,6 +596,7 @@ fn run_aei(a: &Args) -> Result<(), String> {
         batch: 32,
         setup_minimum: 0.0,
         time_factor: 1.0,
+        reserve_share: RESERVE_SHARE,
         tc: HashMap::new(),
         input: Input { lines: rx, queued: VecDeque::new(), quit: false },
     };
@@ -693,17 +708,20 @@ mod tests {
             .into();
         let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
         // A move: 85% of the move time and 5% of the reserve, less 0.3 s.
-        assert!(close(turn_seconds(&tc, "g", 0.0, 1.0), 1.7 + 1.5 - 0.3));
+        assert!(close(turn_seconds(&tc, "g", 0.0, 1.0, RESERVE_SHARE), 1.7 + 1.5 - 0.3));
         // A setup with a minute's minimum: the turn limit (10 s) doesn't
         // cut it below the minute, though 85% of that minute caps it.
-        assert!(close(turn_seconds(&tc, "g", 60.0, 1.0), 51.0 - 0.3));
+        assert!(close(turn_seconds(&tc, "g", 60.0, 1.0, RESERVE_SHARE), 51.0 - 0.3));
         let untimed_turns: HashMap<String, f64> =
             [("tcmove", 2.0), ("greserve", 30.0)].map(|(k, v)| (k.to_string(), v)).into();
-        assert!(close(turn_seconds(&untimed_turns, "g", 60.0, 1.0), 51.0 + 1.5 - 0.3));
+        assert!(close(turn_seconds(&untimed_turns, "g", 60.0, 1.0, RESERVE_SHARE), 51.0 + 1.5 - 0.3));
         // A minimum under the move time changes nothing.
-        assert!(close(turn_seconds(&tc, "g", 1.0, 1.0), turn_seconds(&tc, "g", 0.0, 1.0)));
+        assert!(close(
+            turn_seconds(&tc, "g", 1.0, 1.0, RESERVE_SHARE),
+            turn_seconds(&tc, "g", 0.0, 1.0, RESERVE_SHARE)
+        ));
         // No time control stays none (analysis), minimum or not.
-        assert_eq!(turn_seconds(&HashMap::new(), "g", 60.0, 1.0), 0.0);
+        assert_eq!(turn_seconds(&HashMap::new(), "g", 60.0, 1.0, RESERVE_SHARE), 0.0);
     }
 
     fn tc(pairs: &[(&str, f64)]) -> HashMap<String, f64> {
@@ -719,31 +737,37 @@ mod tests {
         // 30 s a move and a 60 s cap. 10 s under it, the plan (85% of the
         // move, 5% of the reserve, less 0.3 s) leaves room to spare.
         let roomy = tc(&[("tcmove", 30.0), ("greserve", 50.0), ("tcmax", 60.0)]);
-        assert!(close(turn_seconds(&roomy, "g", 0.0, 1.0), 25.5 + 2.5 - 0.3));
+        assert!(close(turn_seconds(&roomy, "g", 0.0, 1.0, RESERVE_SHARE), 25.5 + 2.5 - 0.3));
         // At the cap, all of the move time goes: anything left is lost.
         let full = tc(&[("tcmove", 30.0), ("greserve", 60.0), ("tcmax", 60.0)]);
-        assert!(close(turn_seconds(&full, "g", 0.0, 1.0), 30.0));
+        assert!(close(turn_seconds(&full, "g", 0.0, 1.0, RESERVE_SHARE), 30.0));
         // 1 s under it, all but that second.
         let near = tc(&[("tcmove", 30.0), ("greserve", 59.0), ("tcmax", 60.0)]);
-        assert!(close(turn_seconds(&near, "g", 0.0, 1.0), 29.0));
+        assert!(close(turn_seconds(&near, "g", 0.0, 1.0, RESERVE_SHARE), 29.0));
         // At 50% only half of what's left is banked, so 0.2 s of room
         // allows 0.4 s left.
         let half = tc(&[("tcmove", 30.0), ("greserve", 39.8), ("tcmax", 40.0), ("tcpercent", 50.0)]);
-        assert!(close(turn_seconds(&half, "g", 0.0, 1.0), 29.6));
+        assert!(close(turn_seconds(&half, "g", 0.0, 1.0, RESERVE_SHARE), 29.6));
         // Time already used this turn counts toward it.
         let mut started = full.clone();
         started.insert("moveused".into(), 10.0);
-        assert!(close(turn_seconds(&started, "g", 0.0, 1.0), 20.0));
+        assert!(close(turn_seconds(&started, "g", 0.0, 1.0, RESERVE_SHARE), 20.0));
         // No cap, or a setup (unused setup time isn't banked): no floor.
         let uncapped = tc(&[("tcmove", 30.0), ("greserve", 60.0)]);
-        assert!(close(turn_seconds(&uncapped, "g", 0.0, 1.0), 25.5 + 3.0 - 0.3));
-        assert!(close(turn_seconds(&full, "g", 60.0, 1.0), 51.0 + 3.0 - 0.3));
+        assert!(close(turn_seconds(&uncapped, "g", 0.0, 1.0, RESERVE_SHARE), 25.5 + 3.0 - 0.3));
+        assert!(close(turn_seconds(&full, "g", 60.0, 1.0, RESERVE_SHARE), 51.0 + 3.0 - 0.3));
     }
 
     #[test]
     fn less_is_held_back_when_less_is_banked() {
         let at = |percent: f64| {
-            turn_seconds(&tc(&[("tcmove", 20.0), ("greserve", 60.0), ("tcpercent", percent)]), "g", 0.0, 1.0)
+            turn_seconds(
+                &tc(&[("tcmove", 20.0), ("greserve", 60.0), ("tcpercent", percent)]),
+                "g",
+                0.0,
+                1.0,
+                RESERVE_SHARE,
+            )
         };
         assert!(close(at(100.0), 17.0 + 3.0 - 0.3));
         assert!(close(at(50.0), 18.5 + 3.0 - 0.3));
@@ -753,12 +777,23 @@ mod tests {
     #[test]
     fn the_time_factor_scales_the_plan_within_the_limits() {
         let usual = tc(&[("tcmove", 20.0), ("greserve", 60.0)]);
-        assert!(close(turn_seconds(&usual, "g", 0.0, 2.0), (17.0 + 3.0) * 2.0 - 0.3));
+        assert!(close(turn_seconds(&usual, "g", 0.0, 2.0, RESERVE_SHARE), (17.0 + 3.0) * 2.0 - 0.3));
         // Not past the move time and the reserve, less the lag margin.
-        assert!(close(turn_seconds(&usual, "g", 0.0, 5.0), 80.0 - 2.3));
+        assert!(close(turn_seconds(&usual, "g", 0.0, 5.0, RESERVE_SHARE), 80.0 - 2.3));
         // Nor past the turn limit's 85%.
         let limited = tc(&[("tcmove", 20.0), ("greserve", 60.0), ("tcturntime", 30.0)]);
-        assert!(close(turn_seconds(&limited, "g", 0.0, 2.0), 25.5 - 0.3));
+        assert!(close(turn_seconds(&limited, "g", 0.0, 2.0, RESERVE_SHARE), 25.5 - 0.3));
+    }
+
+    #[test]
+    fn the_reserve_share_sets_how_fast_the_reserve_is_spent() {
+        let usual = tc(&[("tcmove", 2.0), ("greserve", 30.0)]);
+        assert!(close(turn_seconds(&usual, "g", 0.0, 1.0, 0.1), 1.7 + 3.0 - 0.3));
+        assert!(close(turn_seconds(&usual, "g", 0.0, 2.0, 0.1), (1.7 + 3.0) * 2.0 - 0.3));
+        // None: the move time's plan alone.
+        assert!(close(turn_seconds(&usual, "g", 0.0, 1.0, 0.0), 1.7 - 0.3));
+        // Still within what the turn has.
+        assert!(close(turn_seconds(&usual, "g", 0.0, 1.0, 2.0), 32.0 - 0.5));
     }
 
     #[test]
@@ -766,15 +801,15 @@ mod tests {
         // Nothing banked and no reserve: all the move time, less the lag
         // margin (0.3 s + a tenth of the move time, at most 3 s).
         let bare = tc(&[("tcmove", 10.0), ("tcpercent", 0.0)]);
-        assert!(close(turn_seconds(&bare, "g", 0.0, 1.0), 10.0 - 1.3));
+        assert!(close(turn_seconds(&bare, "g", 0.0, 1.0, RESERVE_SHARE), 10.0 - 1.3));
         let long = tc(&[("tcmove", 60.0), ("tcpercent", 0.0)]);
-        assert!(close(turn_seconds(&long, "g", 0.0, 1.0), 60.0 - 3.0));
+        assert!(close(turn_seconds(&long, "g", 0.0, 1.0, RESERVE_SHARE), 60.0 - 3.0));
         // The turn limit counts time already used this turn.
         let limited = tc(&[("tcmove", 10.0), ("greserve", 300.0), ("tcturntime", 12.0), ("moveused", 5.0)]);
-        assert!(close(turn_seconds(&limited, "g", 0.0, 1.0), 12.0 - 5.0 - 1.3));
+        assert!(close(turn_seconds(&limited, "g", 0.0, 1.0, RESERVE_SHARE), 12.0 - 5.0 - 1.3));
         // At 100% with a reserve, the margin never binds.
         let usual = tc(&[("tcmove", 2.0), ("greserve", 30.0), ("tcturntime", 10.0)]);
-        assert!(close(turn_seconds(&usual, "g", 0.0, 1.0), 1.7 + 1.5 - 0.3));
+        assert!(close(turn_seconds(&usual, "g", 0.0, 1.0, RESERVE_SHARE), 1.7 + 1.5 - 0.3));
     }
 
     #[test]

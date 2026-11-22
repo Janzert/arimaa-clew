@@ -153,6 +153,13 @@ def test_turn_time_follows_tcmax_tcpercent_and_the_hard_limit(capsys):
     assert close(at(tcmove=20.0, greserve=60.0, tcturntime=30.0), 25.5 - 0.3), "within the limits"
     a.time_factor = 5.0
     assert close(at(tcmove=20.0, greserve=60.0), 80.0 - 2.3)
+    a.time_factor = 1.0
+    a.reserve_share = 0.1
+    assert close(at(tcmove=2.0, greserve=30.0), 1.7 + 3.0 - 0.3), "the reserve share"
+    a.reserve_share = 0.0
+    assert close(at(tcmove=2.0, greserve=30.0), 1.7 - 0.3)
+    a.reserve_share = 2.0
+    assert close(at(tcmove=2.0, greserve=30.0), 32.0 - 0.5), "within the limits"
 
 
 def test_early_stop_and_time_factor_are_options(capsys):
@@ -160,11 +167,12 @@ def test_early_stop_and_time_factor_are_options(capsys):
     a.engine.new_game()
     a.tc.update(tcmove=20.0, greserve=60.0)
     a.time_factor = 3.0
+    a.reserve_share = 0.5
     assert abs(a.turn_seconds() - (17.0 + 3.0 - 0.3)) < 1e-9, "not in a setup"
     import io
 
-    a.run(io.StringIO("setoption name time_factor value 2\nsetoption name early_stop value 0.5\nquit\n"))
-    assert a.time_factor == 2.0
+    a.run(io.StringIO("setoption name time_factor value 2\nsetoption name early_stop value 0.5\nsetoption name reserve_share value 0.1\nquit\n"))
+    assert a.time_factor == 2.0 and a.reserve_share == 0.1
 
 
 def after_setups(capsys, a):
