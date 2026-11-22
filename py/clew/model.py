@@ -43,6 +43,11 @@ class NetConfig:
     # (3x3, `channels` wide) before the encoder layers; 0 embeds the input
     # planes directly.
     stem_blocks: int = 0
+    # Start the value head's output layer at zero, so a fresh net values
+    # every position at 0. A fresh transformer otherwise gave about -0.1
+    # to the side to move, which made passing look good to the search
+    # (80% of first-generation targets, against ~35% for the conv nets).
+    zero_value_init: bool = False
     # Input planes: 56, or 58 for single-step mode (experiment E3), plus 6
     # with the rules-derived features (experiment E10).
     in_planes: int = NUM_PLANES
@@ -241,6 +246,9 @@ class Net(nn.Module):
         self.v_conv = nn.Conv2d(c, hc, 1)
         self.v_fc = nn.Linear(2 * hc, cfg.value_hidden)
         self.v_out = nn.Linear(cfg.value_hidden, 1)
+        if cfg.zero_value_init:
+            nn.init.zeros_(self.v_out.weight)
+            nn.init.zeros_(self.v_out.bias)
         # Auxiliary heads (training only).
         self.soft_out = nn.Conv2d(hc, POLICY_PLANES, 1)
         self.soft_pass = nn.Linear(2 * hc, 1)

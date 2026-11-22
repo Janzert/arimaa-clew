@@ -169,6 +169,9 @@ def test_transformer_net():
     plain = count_flops(Net(NetConfig(blocks=2, channels=32, block="tf")), aux=False)
     stem = 2 * 64 * (9 * clew.NUM_PLANES * 32 + 2 * 9 * 32 * 32 + 32 * 32 - clew.NUM_PLANES * 32)
     assert count_flops(hy, aux=False) - plain == stem
+    z = Net(NetConfig(blocks=2, channels=32, block="tf", zero_value_init=True)).eval()
+    with torch.no_grad():
+        assert torch.all(z(x)[1] == 0)
 
 
 def _fake_shard(rng, n, width):
