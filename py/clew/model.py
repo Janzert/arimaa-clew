@@ -39,6 +39,10 @@ class NetConfig:
     heads: int = 4
     ffn_mult: int = 2
     smolgen: int = 0
+    # Transformer only: a convolutional stem of this many residual blocks
+    # (3x3, `channels` wide) before the encoder layers; 0 embeds the input
+    # planes directly.
+    stem_blocks: int = 0
     # Input planes: 56, or 58 for single-step mode (experiment E3), plus 6
     # with the rules-derived features (experiment E10).
     in_planes: int = NUM_PLANES
@@ -186,7 +190,7 @@ class Transformer(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         d = cfg.channels
-        self.embed = nn.Linear(cfg.in_planes, d)
+        self.embed = nn.Linear(d if cfg.stem_blocks else cfg.in_planes, d)
         self.pos = nn.Parameter(torch.randn(64, d) * 0.02)
         self.smolgen_shared = nn.Linear(cfg.smolgen, 64 * 64) if cfg.smolgen else None
 
@@ -210,7 +214,13 @@ class Net(nn.Module):
         self.cfg = cfg
         c, hc = cfg.channels, cfg.head_channels
         if cfg.block == "tf":
-            self.stem = nn.Identity()
+            if cfg.stem_blocks:
+                self.stem = nn.Sequential(
+                    nn.Conv2d(cfg.in_planes, c, 3, padding=1, bias=False),
+                    *[Block(c) for _ in range(cfg.stem_blocks)],
+                )
+            else:
+                self.stem = nn.Identity()
             self.blocks = Transformer(cfg)
         else:
             self.stem = nn.Conv2d(cfg.in_planes, c, 3, padding=1, bias=False)

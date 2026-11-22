@@ -162,6 +162,13 @@ def test_transformer_net():
     x = torch.rand(2, clew.NUM_PLANES, 8, 8)
     with torch.no_grad():
         assert torch.allclose(again.eval()(x)[0], sg(x)[0])
+    # A convolutional stem in front: the encoder embeds its channels.
+    hy = Net(NetConfig(blocks=2, channels=32, block="tf", stem_blocks=1)).eval()
+    assert hy.blocks.embed.in_features == 32
+    assert hy(x)[0].shape == (2, clew.NUM_ACTIONS)
+    plain = count_flops(Net(NetConfig(blocks=2, channels=32, block="tf")), aux=False)
+    stem = 2 * 64 * (9 * clew.NUM_PLANES * 32 + 2 * 9 * 32 * 32 + 32 * 32 - clew.NUM_PLANES * 32)
+    assert count_flops(hy, aux=False) - plain == stem
 
 
 def _fake_shard(rng, n, width):
