@@ -51,12 +51,22 @@ def losses(out, batch, w: LossWeights):
     return total, terms
 
 
-def make_optimizer(model, lr, weight_decay=3e-5, momentum=0.9):
+def make_optimizer(model, lr, kind="sgd", weight_decay=None, momentum=0.9):
+    """SGD with Nesterov momentum (the default), or AdamW ("adamw"). Biases
+    and norm parameters get no weight decay. AdamW's decay is decoupled
+    (scaled by the learning rate), so its default is larger."""
     decay, no_decay = [], []
     for name, p in model.named_parameters():
         (no_decay if p.ndim <= 1 else decay).append(p)
+    if kind == "adamw":
+        wd = 1e-4 if weight_decay is None else weight_decay
+        groups = [{"params": decay, "weight_decay": wd}, {"params": no_decay, "weight_decay": 0.0}]
+        return torch.optim.AdamW(groups, lr=lr)
+    if kind != "sgd":
+        raise ValueError(f"unknown optimizer {kind!r}")
+    wd = 3e-5 if weight_decay is None else weight_decay
     return torch.optim.SGD(
-        [{"params": decay, "weight_decay": weight_decay}, {"params": no_decay, "weight_decay": 0.0}],
+        [{"params": decay, "weight_decay": wd}, {"params": no_decay, "weight_decay": 0.0}],
         lr=lr,
         momentum=momentum,
         nesterov=True,

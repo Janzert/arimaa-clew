@@ -33,6 +33,9 @@ DEFAULTS = {
     "train": {
         "batch": 256,
         "lr": 0.01,
+        # "sgd" (Nesterov momentum 0.9) or "adamw" (for E6's transformer;
+        # its learning rate wants to be ~10x smaller).
+        "optimizer": "sgd",
         "reuse": 8.0,
         "q_mix": 0.5,
         "shard_samples": 20000,
@@ -195,7 +198,7 @@ def main(argv=None):
     features = bool(cfg["selfplay"].get("features", False))
     cfg["net"]["in_planes"] = (NUM_PLANES_SINGLE if single else NUM_PLANES) + (FEATURE_PLANES if features else 0)
     model = Net(NetConfig(**cfg["net"])).to(device)
-    opt = make_optimizer(model, tc["lr"])
+    opt = make_optimizer(model, tc["lr"], tc.get("optimizer", "sgd"))
     infer_flops = count_flops(model, aux=False)
     train_flops = count_flops(model, aux=True)
     st = {"generation": 0, "samples": 0, "evals": 0, "selfplay_flops": 0.0, "train_flops": 0.0,
