@@ -1,4 +1,5 @@
-"""The network: a preactivation ResNet with global pooling, a policy head over
+"""The network: a preactivation ResNet with global pooling (or, for
+experiment E6, a transformer over the 64 squares), a policy head over
 Clew's action planes, a value head, and the auxiliary heads.
 
 Inference (self-play) runs only the policy and value heads
@@ -29,8 +30,15 @@ class NetConfig:
     value_hidden: int = 64
     # "res" (two 3x3 convolutions) or "nbt" (KataGo's nested bottleneck: a
     # 1x1 down to half the channels, two inner residual pairs of 3x3, a 1x1
-    # back up), for experiment E6.
+    # back up), for experiment E6, or "tf": a transformer trunk instead of
+    # convolutions, `blocks` encoder layers of width `channels`.
     block: str = "res"
+    # Transformer only: attention heads, the feed-forward layer's width as a
+    # multiple of `channels`, and smolgen (Lc0's attention biases generated
+    # from the whole position) with this hidden size, 0 for none.
+    heads: int = 4
+    ffn_mult: int = 2
+    smolgen: int = 0
     # Input planes: 56, or 58 for single-step mode (experiment E3), plus 6
     # with the rules-derived features (experiment E10).
     in_planes: int = NUM_PLANES
@@ -103,19 +111,116 @@ class NestedBottleneck(nn.Module):
         return x + self.up(F.relu(self.bn_out(h)))
 
 
+class Smolgen(nn.Module):
+    """Lc0's smolgen: per-head (64, 64) attention biases generated from the
+    whole position. Each square is compressed to a few values, the board's
+    worth is mapped to a hidden vector per head, and `shared` (one linear
+    layer used by every encoder layer) expands each to the 64x64 biases."""
+
+    COMPRESS = 16
+
+    def __init__(self, d, heads, hidden, shared):
+        super().__init__()
+        self.heads, self.hidden = heads, hidden
+        self.compress = nn.Linear(d, self.COMPRESS, bias=False)
+        self.fc1 = nn.Linear(64 * self.COMPRESS, hidden)
+        self.ln1 = nn.LayerNorm(hidden)
+        self.fc2 = nn.Linear(hidden, heads * hidden)
+        self.ln2 = nn.LayerNorm(heads * hidden)
+        # A list keeps the shared layer out of this module's parameters, so
+        # it's counted (and saved) once, by the net.
+        self.shared = [shared]
+
+    def forward(self, x):
+        b = x.shape[0]
+        h = self.compress(x).flatten(1)
+        h = self.ln1(F.silu(self.fc1(h)))
+        h = self.ln2(F.silu(self.fc2(h))).view(b, self.heads, self.hidden)
+        return self.shared[0](h).view(b, self.heads, 64, 64)
+
+
+class Attention(nn.Module):
+    def __init__(self, d, heads, smolgen=None):
+        super().__init__()
+        assert d % heads == 0
+        self.d, self.heads = d, heads
+        self.qkv = nn.Linear(d, 3 * d)
+        self.out = nn.Linear(d, d)
+        self.smolgen = smolgen
+
+    def forward(self, x):
+        b, t, d = x.shape
+        h = self.heads
+        q, k, v = self.qkv(x).view(b, t, 3, h, d // h).permute(2, 0, 3, 1, 4)
+        s = (q @ k.transpose(-1, -2)) * (d // h) ** -0.5
+        if self.smolgen is not None:
+            s = s + self.smolgen(x)
+        a = s.softmax(dim=-1) @ v
+        return self.out(a.transpose(1, 2).reshape(b, t, d))
+
+    def extra_macs(self):
+        # Scores and the weighted sum: 64 x 64 x d each.
+        return 2 * 64 * 64 * self.d
+
+
+class EncoderLayer(nn.Module):
+    """Pre-norm: x + attention(LN(x)), then x + FFN(LN(x))."""
+
+    def __init__(self, d, heads, ffn_mult, smolgen=None):
+        super().__init__()
+        self.ln1 = nn.LayerNorm(d)
+        self.attn = Attention(d, heads, smolgen)
+        self.ln2 = nn.LayerNorm(d)
+        self.ff1 = nn.Linear(d, ffn_mult * d)
+        self.ff2 = nn.Linear(ffn_mult * d, d)
+
+    def forward(self, x):
+        x = x + self.attn(self.ln1(x))
+        return x + self.ff2(F.relu(self.ff1(self.ln2(x))))
+
+
+class Transformer(nn.Module):
+    """The squares as 64 tokens: (B, planes, 8, 8) -> (B, d, 8, 8), so the
+    convolutional heads work on it unchanged."""
+
+    def __init__(self, cfg):
+        super().__init__()
+        d = cfg.channels
+        self.embed = nn.Linear(cfg.in_planes, d)
+        self.pos = nn.Parameter(torch.randn(64, d) * 0.02)
+        self.smolgen_shared = nn.Linear(cfg.smolgen, 64 * 64) if cfg.smolgen else None
+
+        def sg():
+            return Smolgen(d, cfg.heads, cfg.smolgen, self.smolgen_shared) if cfg.smolgen else None
+
+        self.layers = nn.ModuleList([EncoderLayer(d, cfg.heads, cfg.ffn_mult, sg()) for _ in range(cfg.blocks)])
+        self.ln = nn.LayerNorm(d)
+
+    def forward(self, x):
+        b, d = x.shape[0], self.pos.shape[1]
+        h = self.embed(x.flatten(2).transpose(1, 2)) + self.pos
+        for layer in self.layers:
+            h = layer(h)
+        return self.ln(h).transpose(1, 2).reshape(b, d, 8, 8)
+
+
 class Net(nn.Module):
     def __init__(self, cfg: NetConfig):
         super().__init__()
         self.cfg = cfg
         c, hc = cfg.channels, cfg.head_channels
-        self.stem = nn.Conv2d(cfg.in_planes, c, 3, padding=1, bias=False)
-        block = NestedBottleneck if cfg.block == "nbt" else Block
-        self.blocks = nn.Sequential(
-            *[
-                block(c, cfg.gpool_channels if (i + 1) % cfg.gpool_every == 0 else 0)
-                for i in range(cfg.blocks)
-            ]
-        )
+        if cfg.block == "tf":
+            self.stem = nn.Identity()
+            self.blocks = Transformer(cfg)
+        else:
+            self.stem = nn.Conv2d(cfg.in_planes, c, 3, padding=1, bias=False)
+            block = NestedBottleneck if cfg.block == "nbt" else Block
+            self.blocks = nn.Sequential(
+                *[
+                    block(c, cfg.gpool_channels if (i + 1) % cfg.gpool_every == 0 else 0)
+                    for i in range(cfg.blocks)
+                ]
+            )
         self.trunk_bn = nn.BatchNorm2d(c)
         self.pool = GlobalPool()
         # Policy: per-square logits for each action plane, pass from pooling.
@@ -191,7 +296,7 @@ def play_outputs(net, x):
 def count_flops(model: Net, aux: bool) -> int:
     """Nominal FLOPs of one forward pass for one position: two per
     multiply-add of each convolution (counted directly, whatever algorithm
-    the library uses) and linear layer."""
+    the library uses) and linear layer, and of attention's products."""
     macs = 0
 
     def conv_hook(m, inp, out):
@@ -201,7 +306,8 @@ def count_flops(model: Net, aux: bool) -> int:
 
     def lin_hook(m, inp, out):
         nonlocal macs
-        macs += m.in_features * m.out_features
+        # Once per vector it's applied to (64 squares in a transformer).
+        macs += m.in_features * (out.numel() // out.shape[0])
 
     hooks = []
     for m in model.modules():
@@ -217,6 +323,7 @@ def count_flops(model: Net, aux: bool) -> int:
     model.train(was_training)
     for h in hooks:
         h.remove()
+    macs += sum(m.extra_macs() for m in model.modules() if hasattr(m, "extra_macs"))
     return 2 * macs
 
 

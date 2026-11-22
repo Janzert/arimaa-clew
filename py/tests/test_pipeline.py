@@ -133,6 +133,37 @@ def test_nested_bottleneck_net():
     assert 0.5 < nbt / default < 2.0, (nbt, default)
 
 
+def test_transformer_net():
+    import copy
+
+    cfg = NetConfig(blocks=2, channels=32, block="tf", heads=4, ffn_mult=2)
+    net = Net(cfg).eval()
+    p, v = net(torch.zeros(2, clew.NUM_PLANES, 8, 8))
+    assert p.shape == (2, clew.NUM_ACTIONS) and v.shape == (2,)
+    out = net(torch.zeros(2, clew.NUM_PLANES, 8, 8), aux=True)
+    assert out["future"].shape == (2, 13, 8, 8)
+    # Each linear layer is counted once per square, and attention's two
+    # products are counted too.
+    d, t = 32, 64
+    layer = t * (d * 3 * d + d * d + 2 * d * 2 * d) + 2 * t * t * d
+    heads_only = count_flops(net, aux=False) // 2 - t * clew.NUM_PLANES * d - 2 * layer
+    assert 0 < heads_only < count_flops(Net(NetConfig()), aux=False) // 2
+    # Smolgen's shared layer is one set of weights, kept that way by a copy
+    # (the EMA) and a state-dict round trip.
+    sg = Net(NetConfig(blocks=3, channels=32, block="tf", smolgen=16)).eval()
+    shared = sg.blocks.smolgen_shared
+    assert all(layer.attn.smolgen.shared[0] is shared for layer in sg.blocks.layers)
+    assert sum(1 for k in sg.state_dict() if "smolgen_shared" in k) == 2
+    ema = copy.deepcopy(sg)
+    assert ema.blocks.layers[2].attn.smolgen.shared[0] is ema.blocks.smolgen_shared
+    assert ema.blocks.smolgen_shared is not shared
+    again = Net(sg.cfg)
+    again.load_state_dict(sg.state_dict())
+    x = torch.rand(2, clew.NUM_PLANES, 8, 8)
+    with torch.no_grad():
+        assert torch.allclose(again.eval()(x)[0], sg(x)[0])
+
+
 def _fake_shard(rng, n, width):
     r = {
         "boards": rng.integers(0, 2**63, (n, 4, 12), dtype=np.uint64),
