@@ -412,6 +412,79 @@ fn encode_states<'py>(
     Ok(PyArray1::from_vec(py, out).reshape([n, size / 64, 8, 8])?.into_any())
 }
 
+/// Whether the side to move can put a rabbit on its goal within `steps`
+/// (a search over its own actions, cut off once no rabbit is near enough).
+fn can_goal(board: &Board, steps: u8) -> bool {
+    use clew_core::action::{for_each_move, our_goal};
+    if our_goal(board) {
+        return true;
+    }
+    if steps == 0 {
+        return false;
+    }
+    // A rabbit needs a step per rank: on rank r (0-based) it needs 7 - r.
+    let near = !0u64 << (8 * (7 - steps.min(7) as u32));
+    if board.bb[0][0] & near == 0 {
+        return false;
+    }
+    let mut found = false;
+    for_each_move(board, steps, |a, after| {
+        if !found && can_goal(after, steps - a.steps()) {
+            found = true;
+        }
+    });
+    found
+}
+
+fn count_actions(board: &Board, steps: u8) -> u32 {
+    let mut n = 0;
+    clew_core::action::for_each_move(board, steps, |_, _| n += 1);
+    n
+}
+
+/// Rules-derived targets for probing a net's activations (stored states as
+/// for `encode_states`, movement phase only): whether the side to move can
+/// reach its goal this turn, whether the opponent could at the start of
+/// its next turn on the board as it stands, and how many actions (steps,
+/// pushes and pulls) each side has: the side to move with its steps left,
+/// the opponent with 4. Returns (goal_us, goal_them) bool and (mob_us,
+/// mob_them) int32 arrays, each (n,).
+#[pyfunction]
+fn probe_targets<'py>(
+    py: Python<'py>,
+    boards: PyReadonlyArray3<u64>,
+    meta: PyReadonlyArray2<u8>,
+    turn: PyReadonlyArray1<u32>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let b = boards.as_array();
+    let m = meta.as_array();
+    let t = turn.as_array();
+    let n = b.shape()[0];
+    if b.shape()[1] != 4 || b.shape()[2] != 12 || m.shape() != [n, META] || t.len() != n {
+        return Err(PyValueError::new_err("array shapes don't match"));
+    }
+    let mut goal = [Array1::<bool>::from_elem(n, false), Array1::<bool>::from_elem(n, false)];
+    let mut mob = [Array1::<i32>::zeros(n), Array1::<i32>::zeros(n)];
+    for i in 0..n {
+        let words: Vec<u64> = b.slice(numpy::ndarray::s![i, .., ..]).iter().copied().collect();
+        let row: Vec<u8> = m.row(i).to_vec();
+        let s = state_from_row(&words, &row, t[i], false);
+        if s.is_setup() {
+            continue;
+        }
+        let flipped = s.board.flipped();
+        goal[0][i] = can_goal(&s.board, s.steps_left);
+        goal[1][i] = can_goal(&flipped, 4);
+        mob[0][i] = count_actions(&s.board, s.steps_left) as i32;
+        mob[1][i] = count_actions(&flipped, 4) as i32;
+    }
+    let [g0, g1] = goal;
+    let [m0, m1] = mob;
+    Ok((g0.into_pyarray(py), g1.into_pyarray(py), m0.into_pyarray(py), m1.into_pyarray(py))
+        .into_pyobject(py)?
+        .into_any())
+}
+
 /// `table[a]` is action `a` mirrored east to west (int64, NUM_ACTIONS).
 #[pyfunction]
 fn mirror_table<'py>(py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
@@ -433,6 +506,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(encode_states, m)?)?;
     m.add_function(wrap_pyfunction!(mirror_table, m)?)?;
     m.add_function(wrap_pyfunction!(describe_action, m)?)?;
+    m.add_function(wrap_pyfunction!(probe_targets, m)?)?;
     m.add("NUM_ACTIONS", NUM_ACTIONS)?;
     m.add("NUM_PLANES", NUM_PLANES)?;
     m.add("NUM_PLANES_SINGLE", clew_core::encode::NUM_PLANES_SINGLE)?;

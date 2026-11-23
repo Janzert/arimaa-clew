@@ -16,5 +16,6 @@ from ._core import (  # noqa: F401
     SelfPlay,
     describe_action,
     encode_states,
+    probe_targets,
     mirror_table,
 )
