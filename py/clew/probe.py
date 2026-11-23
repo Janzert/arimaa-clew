@@ -27,10 +27,22 @@ stream), and the trunk's output after its batch norm. Two baselines:
 computation), and with ``--untrained`` a net of the same shape at random
 weights.
 
+With ``--strategic``, the concepts are instead those of
+``clew.concept_labels``: hostages (``hostage_them``, its strict tier,
+``hostage_us``, ``holder_us``, ``defender_them``), frames (``framed``,
+``pinned``, ``framer``), camel and elephant blockades (``blockade_us``,
+``blockade_them``, ``blockader``) and mobility (``moves_now``,
+``escape``, ``reach``, counts; ``confined``, to 8 squares or fewer),
+tied pieces, and per position whether our strongest free piece is the
+elephant, whether it is stronger than theirs, and whether there is a
+hostage, frame or blockade. ``--labelled FILE`` adds the
+positions of a label.py file (turn starts without history), a fifth of
+its games held out.
+
 Scores are AUC for yes-or-no concepts and R^2 for counts, on the
 positions held out from fitting (the last fifth of each shard).
 
-    python -m clew.probe NET.pt [NET.pt ...] --shards DIR [--untrained]
+    python -m clew.probe NET.pt [NET.pt ...] --shards DIR [--untrained] [--strategic] [--labelled FILE]
 """
 
 import argparse
@@ -43,7 +55,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from . import NUM_PLANES, encode_states, probe_targets
+from . import NUM_PLANES, concept_labels, encode_states, probe_targets
 from .match import load
 from .model import Net, NetConfig
 
@@ -63,6 +75,11 @@ SQUARE_CONCEPTS = {
 SCALAR_CONCEPTS = {"goal_us": False, "goal_them": False, "mob_us": True, "mob_them": True}
 TRAPS = np.array([18, 21, 42, 45])
 
+# Whether each concept of the set being probed is a count (R^2) rather
+# than yes or no (AUC); `targets` and `strategic_targets` fill them.
+SQUARE_REG = {c: v[2] for c, v in SQUARE_CONCEPTS.items()}
+SCALAR_REG = dict(SCALAR_CONCEPTS)
+
 
 def load_positions(shard_dir, test_share=0.2):
     """Movement-phase records of every shard in `shard_dir`, and whether
@@ -77,6 +94,21 @@ def load_positions(shard_dir, test_share=0.2):
         test.append(np.arange(n) >= int(n * (1 - test_share)))
     data = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
     return data, np.concatenate(test)
+
+
+def load_labelled(path, test_share=0.2):
+    """Positions of a label.py file (turn starts without history, as the
+    engine takes a position it is given), and whether each is held out
+    (a `test_share` of the games, by a hash of the game id)."""
+    import zlib
+
+    from .explorer import gallery_arrays
+
+    lines = [l for l in open(path) if "[" in l]
+    gallery = [{"board": l[l.index("[") : l.rindex("]") + 1], "side": l.split()[2]} for l in lines]
+    boards, meta, turn = gallery_arrays(gallery)
+    test = np.array([zlib.crc32(l.split()[0].encode()) % 100 < 100 * test_share for l in lines])
+    return {"boards": boards, "meta": meta, "turn": turn}, test
 
 
 def targets(data):
@@ -100,6 +132,65 @@ def targets(data):
             y = y * 4
         squares[name] = (pos, sq, y)
     return inputs, squares, {k: v.astype(np.float32) for k, v in scalars.items()}
+
+
+def strategic_targets(data, threads=8):
+    """Inputs and targets for the strategic concepts of
+    `clew.concept_labels`: hostages, frames, blockades, the mobility of
+    camels and elephants, tied pieces and the strongest free piece. Fills
+    SQUARE_REG and SCALAR_REG."""
+    n = len(data["turn"])
+    x = encode_states(data["boards"], data["meta"], data["turn"], np.zeros(n, bool), False, False)
+    inputs = x.reshape(n, -1, 64).astype(np.uint8)  # all planes are 0 or 1
+    us_k = inputs[:, 0:6] > 0
+    them_k = inputs[:, 6:12] > 0
+    us, them = us_k.any(1), them_k.any(1)
+    pieces = us | them
+    traps = np.zeros((n, 64), bool)
+    traps[:, TRAPS] = True
+    near_trap = np.zeros((n, 64), bool)
+    for t in TRAPS:
+        for d in (-8, 8, -1, 1):
+            near_trap[:, t + d] = True
+    em_us = us_k[:, 4:6].any(1)
+    em_them = them_k[:, 4:6].any(1)
+    lab = concept_labels(data["boards"], data["meta"], data["turn"], True, threads)
+    defs = {
+        "hostage_them": (lab["hostage"] >= 2, them_k[:, 1:].any(1), False),
+        "hostage_them_strict": (lab["hostage"] >= 3, them_k[:, 1:].any(1), False),
+        "hostage_us": (lab["hostage"] >= 2, us_k[:, 1:].any(1), False),
+        "holder_us": (lab["holder"] >= 2, us, False),
+        "defender_them": (lab["defender"] >= 2, them, False),
+        "framed": (lab["framed"] > 0, pieces & traps, False),
+        "pinned": (lab["pinned"] > 0, pieces & near_trap, False),
+        "framer": (lab["framer"] > 0, pieces, False),
+        "blockade_us": (lab["blockade"] > 0, em_us, False),
+        "blockade_them": (lab["blockade"] > 0, em_them, False),
+        "blockader": (lab["blockader"] > 0, pieces, False),
+        "tied_us": (lab["tied"] > 0, us, False),
+        "tied_them": (lab["tied"] > 0, them, False),
+        "moves_now": (lab["moves_now"], em_us | em_them, True),
+        "confined": (lab["confinement"] <= 8, em_us | em_them, False),
+        "escape": (lab["escape"], em_us | em_them, True),
+        "reach": (lab["reach"], em_us | em_them, True),
+    }
+    squares = {}
+    SQUARE_REG.clear()
+    for name, (y, mask, reg) in defs.items():
+        pos, sq = np.nonzero(mask)
+        squares[name] = (pos, sq, y[pos, sq].astype(np.float32))
+        SQUARE_REG[name] = reg
+    sf = lab["strongest_free"]
+    scalars = {
+        "free_us_elephant": (sf[:, 0] == 5).astype(np.float32),
+        "free_ahead": (sf[:, 0] > sf[:, 1]).astype(np.float32),
+        "any_hostage_them": ((lab["hostage"] >= 2) & them_k[:, 1:].any(1)).any(1).astype(np.float32),
+        "any_frame": (lab["framed"] > 0).any(1).astype(np.float32),
+        "any_blockade": ((lab["blockade"] > 0) & (em_us | em_them)).any(1).astype(np.float32),
+    }
+    SCALAR_REG.clear()
+    SCALAR_REG.update({c: False for c in scalars})
+    return inputs, squares, scalars
 
 
 def sample(pos, y, binary, test, cap, rng):
@@ -149,7 +240,7 @@ def collect(net, inputs, squares, picks, batch=1024):
     with torch.no_grad():
         for s in range(0, n, batch):
             e = min(n, s + batch)
-            xb = torch.as_tensor(inputs[s:e], device=DEVICE).view(-1, NUM_PLANES, 8, 8)
+            xb = torch.as_tensor(inputs[s:e], device=DEVICE).float().view(-1, NUM_PLANES, 8, 8)
             layers = {"input": xb.flatten(2)} if net is None else layer_outputs(net, xb)
             for name, h in layers.items():
                 f = feats.setdefault(name, {"pooled": [], "sq": {}})
@@ -239,10 +330,10 @@ def probe_net(net, inputs, squares, scalars, picks, splits, scalar_split):
         for c, (pos, sq, y) in squares.items():
             tr, te = splits[c]
             xs = f["sq"][c]
-            row[c] = fit(xs[tr], y[picks[c]][tr], xs[te], y[picks[c]][te], SQUARE_CONCEPTS[c][2])
+            row[c] = fit(xs[tr], y[picks[c]][tr], xs[te], y[picks[c]][te], SQUARE_REG[c])
         tr, te = scalar_split
         for c, y in scalars.items():
-            row[c] = fit(f["pooled"][tr], y[tr], f["pooled"][te], y[te], SCALAR_CONCEPTS[c])
+            row[c] = fit(f["pooled"][tr], y[tr], f["pooled"][te], y[te], SCALAR_REG[c])
         out[layer] = row
         print(f"  {layer:7s} " + " ".join(f"{c}={v:.3f}" for c, v in row.items()), file=sys.stderr, flush=True)
     return out
@@ -252,6 +343,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("nets", nargs="+")
     ap.add_argument("--shards", required=True, help="directory of self-play shards to take positions from")
+    ap.add_argument("--labelled", help="also take the positions of this label.py file")
+    ap.add_argument("--strategic", action="store_true", help="probe the strategic concepts (concept_labels)")
     ap.add_argument("--untrained", action="store_true", help="also probe a net at random weights")
     ap.add_argument("--cap", type=int, default=60000, help="training samples per concept")
     ap.add_argument("--threads", type=int, default=8)
@@ -265,11 +358,15 @@ def main(argv=None):
     rng = np.random.default_rng(args.seed)
 
     data, test = load_positions(args.shards)
-    inputs, squares, scalars = targets(data)
+    if args.labelled:
+        extra, extra_test = load_labelled(args.labelled)
+        data = {k: np.concatenate([data[k], extra[k]]) for k in data}
+        test = np.concatenate([test, extra_test])
+    inputs, squares, scalars = strategic_targets(data, args.threads) if args.strategic else targets(data)
     print(f"{len(inputs)} positions, {test.sum()} held out", file=sys.stderr)
     picks, splits = {}, {}
     for c, (pos, _, y) in squares.items():
-        tr, te = sample(pos, y, not SQUARE_CONCEPTS[c][2], test, args.cap, rng)
+        tr, te = sample(pos, y, not SQUARE_REG[c], test, args.cap, rng)
         idx = np.concatenate([tr, te])
         order = np.argsort(idx)
         picks[c] = idx[order]
@@ -280,8 +377,8 @@ def main(argv=None):
     rates = {c: float(y.mean()) for c, (_, _, y) in squares.items()}
     rates.update({c: float(y.mean()) for c, y in scalars.items()})
     print("mean target: " + " ".join(f"{c}={v:.4f}" for c, v in rates.items()), file=sys.stderr)
-    yes = {c: int((y[picks[c]] > 0).sum()) for c, (_, _, y) in squares.items() if not SQUARE_CONCEPTS[c][2]}
-    yes.update({c: int(y.sum()) for c, y in scalars.items() if not SCALAR_CONCEPTS[c]})
+    yes = {c: int((y[picks[c]] > 0).sum()) for c, (_, _, y) in squares.items() if not SQUARE_REG[c]}
+    yes.update({c: int(y.sum()) for c, y in scalars.items() if not SCALAR_REG[c]})
     print("yes samples: " + " ".join(f"{c}={v}" for c, v in yes.items()), file=sys.stderr)
 
     results = {"positions": len(inputs), "held_out": int(test.sum()), "mean_target": rates, "yes": yes, "nets": {}}

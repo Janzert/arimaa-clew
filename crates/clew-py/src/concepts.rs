@@ -32,9 +32,10 @@
 //!   **full blockade** when it can't leave its square in one turn even
 //!   with every friend helping (an exact search) and isn't on a trap; a
 //!   **near blockade** when it isn't fully blockaded but its confinement
-//!   is at most four squares (the escape cost is left as a mobility
-//!   measure: a piece slow to develop behind its own lines has a high
-//!   one without being blockaded). The
+//!   is at most four squares, or its escape cost is over four steps and
+//!   at least three of its sides are walls (the board's edge, or enemies
+//!   it can't push away). A piece slow to develop behind its own lines
+//!   has a high escape cost without being walled in. The
 //!   **blockaders** are the enemy pieces bordering its confinement.
 //! - A piece is **tied** if it's a hostage, holder or tied defender (at
 //!   the standard tier or above), framed, pinned or a framer, or fully or
@@ -462,7 +463,13 @@ fn label_frame(board: &Board, l: &mut Labels, m: impl Fn(usize) -> usize, strict
                 empty >> n & 1 != 0 || (weaker >> n & 1 != 0 && neighbors(1u64 << n) & empty != 0)
             });
             let full = TRAPS >> x & 1 == 0 && !open && !can_leave(board, x, k);
-            let near = !full && size <= 4;
+            // Walls: sides that are off the board or held by an enemy it
+            // can't push away.
+            let walls = 4 - neighbors(1u64 << x).count_ones()
+                + bits(neighbors(1u64 << x) & board.occ[THEM])
+                    .filter(|&n| weaker >> n & 1 == 0 || neighbors(1u64 << n) & empty == 0)
+                    .count() as u32;
+            let near = !full && (size <= 4 || (escape > 4 && walls >= 3));
             if full || near {
                 l.blockade[mx] = if full { 2 } else { 1 };
                 for b in bits(neighbors(region) & !region & board.occ[THEM]) {
