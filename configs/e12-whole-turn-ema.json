@@ -1,0 +1,6 @@
+{
+  "_comment": "E12 arm with the EMA on (the default): self-play searches each movement turn from one root (3x a decision's visits), as play does. Its control is default-b6c64.json.",
+  "selfplay": {"games": 768, "full_visits": 200, "fast_visits": 40, "turn_cap": 300, "max_nodes": 3000,
+               "whole_turn": true, "turn_visits_mult": 3.0, "turn_finish_share": 0.25},
+  "train": {"shard_samples": 20000, "min_samples": 20000, "lr": 0.01, "reuse": 8.0}
+}
