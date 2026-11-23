@@ -1,5 +1,5 @@
 {
-  "_comment": "E8 arm: uniform sampling instead of surprise weighting.",
+  "_comment": "E8 arm: uniform sampling instead of surprise weighting; otherwise r009's recipe (the EMA off).",
   "net": {
     "blocks": 6,
     "channels": 64
@@ -16,6 +16,7 @@
     "min_samples": 20000,
     "lr": 0.01,
     "reuse": 8.0,
-    "surprise": false
+    "surprise": false,
+    "ema": 0.0
   }
 }
