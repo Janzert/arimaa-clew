@@ -337,3 +337,30 @@ def test_whole_turn_self_play_records_every_decision_of_a_full_turn():
     # Records one step or more into a turn come from the turn's search.
     assert (r["meta"][:, 0] < 4).any()
     assert np.isfinite(r["policy_p"]).all()
+
+
+def test_resigned_records_leave_out_their_truncated_targets():
+    from clew.train import LossWeights, losses
+
+    torch.manual_seed(0)
+    net = Net(NetConfig(blocks=1, channels=16))
+    r = records()
+    n = len(r["z"])
+    w = Window.__new__(Window)
+    w.data, w.size, w.probs = r, n, None
+    b = make_batch(w, 64, np.random.default_rng(1), "cpu")
+    with torch.no_grad():
+        out = net(b["x"], aux=True)
+    _, base = losses(out, b, LossWeights())
+    # Marking every sample resigned leaves turns-left and the final board
+    # out entirely; with garbage targets the loss doesn't change.
+    b2 = dict(b, resigned=torch.ones(64, dtype=torch.bool), turns_left=b["turns_left"] * 0 + 1e4,
+              final=b["final"].flip(0))
+    _, t2 = losses(out, b2, LossWeights())
+    assert float(t2["turns_left"]) == 0.0 and float(t2["final"]) == 0.0
+    # Far from the resignation the future board still counts; near it, not.
+    assert torch.isclose(t2["future"], base["future"])
+    b3 = dict(b2, turns_left=b["turns_left"] * 0 + 3)
+    _, t3 = losses(out, b3, LossWeights())
+    assert float(t3["future"]) == 0.0 and float(t3["losses"]) == 0.0
+    assert torch.isclose(t3["policy"], base["policy"])

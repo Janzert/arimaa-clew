@@ -191,6 +191,10 @@ def make_batch(window, batch_size, rng, device, q_mix=0.5, single=False, mirror_
         "turns_left": t(d["turns_left"][idx]),
         # 255 (a resigned game: reason unknown) is no target.
         "reason": t(np.where(meta[:, 4] == 255, -100, meta[:, 4].astype(np.int64)), torch.int64),
+        # A resigned game's turns left count to the resignation, and its
+        # final board (and a future board past the resignation) is the
+        # board it resigned on: train.losses leaves those targets out.
+        "resigned": t(meta[:, 4] == 255, torch.bool),
         "losses": t(d["losses"][idx].astype(np.float32)),
         "future": t(unpack_board(d["future"][idx], mir), torch.int64),
         "final": t(unpack_board(d["final"][idx], mir), torch.int64),

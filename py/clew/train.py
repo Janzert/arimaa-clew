@@ -29,6 +29,20 @@ def policy_ce(logits, target):
     return -(target * F.log_softmax(logits, dim=1)).sum(dim=1).mean()
 
 
+# Turns ahead of a record's future-board and losses targets (the Rust
+# side's record::FUTURE_TURNS).
+FUTURE_TURNS = 8
+
+
+def masked(loss, pred, target, keep):
+    """`loss` over the samples `keep` selects (0 when there are none)."""
+    if keep.all():
+        return loss(pred, target)
+    if not keep.any():
+        return pred.sum() * 0.0
+    return loss(pred[keep], target[keep])
+
+
 def losses(out, batch, w: LossWeights):
     """Each term's loss (unweighted) and the weighted total."""
     terms = {}
@@ -42,13 +56,21 @@ def losses(out, batch, w: LossWeights):
         terms["opp_policy"] = out["policy"].sum() * 0
     terms["value"] = F.mse_loss(torch.tanh(out["value"]), batch["value"])
     terms["stv"] = F.mse_loss(out["stv"], batch["stv"])
-    terms["turns_left"] = F.huber_loss(out["turns_left"], batch["turns_left"] / TURNS_LEFT_SCALE)
+    # A resigned game's records give no turns-left or final-board target,
+    # nor future-board and losses targets within FUTURE_TURNS of the
+    # resignation (batches from before resignation existed have no flag).
+    resigned = batch.get("resigned")
+    if resigned is None:
+        resigned = torch.zeros_like(batch["turns_left"], dtype=torch.bool)
+    played = ~resigned
+    near = played | (batch["turns_left"] >= FUTURE_TURNS)
+    terms["turns_left"] = masked(F.huber_loss, out["turns_left"], batch["turns_left"] / TURNS_LEFT_SCALE, played)
     known = batch["reason"] >= 0
     terms["reason"] = (F.cross_entropy(out["reason"][known], batch["reason"][known]) if known.any()
                        else out["reason"].sum() * 0.0)
-    terms["losses"] = F.mse_loss(out["losses"], batch["losses"])
-    terms["future"] = F.cross_entropy(out["future"].flatten(2), batch["future"])
-    terms["final"] = F.cross_entropy(out["final"].flatten(2), batch["final"])
+    terms["losses"] = masked(F.mse_loss, out["losses"], batch["losses"], near)
+    terms["future"] = masked(F.cross_entropy, out["future"].flatten(2), batch["future"], near)
+    terms["final"] = masked(F.cross_entropy, out["final"].flatten(2), batch["final"], played)
     total = sum(getattr(w, k) * v for k, v in terms.items())
     return total, terms
 
