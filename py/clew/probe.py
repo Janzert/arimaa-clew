@@ -165,9 +165,10 @@ def collect(net, inputs, squares, picks, batch=1024):
     return feats
 
 
-def fit(xtr, ytr, xte, yte, regression, l2=1e-4, iters=200):
+def fit(xtr, ytr, xte, yte, regression, l2=1e-4, iters=200, weights=False):
     """A linear probe by full-batch L-BFGS on standardized inputs; its score
-    on the held-out samples (R^2 or AUC)."""
+    on the held-out samples (R^2 or AUC). With `weights`, also the probe
+    on the raw inputs, (w, b): a logit, or the count itself, is x @ w + b."""
     xtr = torch.as_tensor(xtr, dtype=torch.float32, device=DEVICE)
     xte = torch.as_tensor(xte, dtype=torch.float32, device=DEVICE)
     mu, sd = xtr.mean(0), xtr.std(0) + 1e-4
@@ -196,8 +197,17 @@ def fit(xtr, ytr, xte, yte, regression, l2=1e-4, iters=200):
         z = lin(xte).squeeze(1).cpu().numpy()
     if regression:
         z = z * float(ys) + float(ym)
-        return float(1 - ((z - yte) ** 2).mean() / max(yte.var(), 1e-9))
-    return auc(z, yte)
+        score = float(1 - ((z - yte) ** 2).mean() / max(yte.var(), 1e-9))
+    else:
+        score = auc(z, yte)
+    if not weights:
+        return score
+    with torch.no_grad():
+        w = lin.weight[0] / sd
+        b = lin.bias[0] - (w * mu).sum()
+        if regression:
+            w, b = w * ys, b * ys + ym
+    return score, w.cpu().numpy(), float(b)
 
 
 def auc(score, y):

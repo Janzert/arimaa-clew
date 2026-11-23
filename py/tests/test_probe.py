@@ -54,3 +54,31 @@ def test_auc():
     assert auc(np.array([0.1, 0.2, 0.3, 0.4]), y) == 1.0
     assert auc(np.array([0.4, 0.3, 0.2, 0.1]), y) == 0.0
     assert auc(np.zeros(4), y) == 0.5
+
+
+def test_legal_mask_matches_the_mobility_count():
+    from clew import legal_mask
+
+    pos = position([(0, ELEPHANT, 27), (0, RABBIT, 8), (1, ELEPHANT, 63)])
+    _, _, mob_us, _ = probe_targets(*pos)
+    assert legal_mask(*pos).sum() == mob_us[0]
+
+
+def test_explorer_moves_are_in_absolute_squares():
+    from clew import NUM_ACTIONS, legal_mask
+    from clew.explorer import action_arrows, gallery_arrays
+
+    def moves(board, side):
+        boards, meta, turn = gallery_arrays([{"board": board, "side": side}])
+        legal = np.nonzero(legal_mask(boards, meta, turn)[0])[0]
+        assert legal.max() < NUM_ACTIONS
+        return {action_arrows(int(a), side, board)[0] for a in legal}
+
+    # Gold elephant d4 (row 4 of the AEI string), silver elephant h8.
+    cells = [" "] * 64
+    cells[4 * 8 + 3] = "E"
+    cells[0 * 8 + 7] = "e"
+    board = "[" + "".join(cells) + "]"
+    assert moves(board, "g") == {"Ed4n", "Ed4s", "Ed4e", "Ed4w"}
+    # Silver to move: its elephant on h8 can go south or west.
+    assert moves(board, "s") == {"eh8s", "eh8w"}

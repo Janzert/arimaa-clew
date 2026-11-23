@@ -485,6 +485,32 @@ fn probe_targets<'py>(
         .into_any())
 }
 
+/// The legal actions of stored states (as for `encode_states`, no
+/// repetition history), as bool (n, NUM_ACTIONS).
+#[pyfunction]
+fn legal_mask<'py>(
+    py: Python<'py>,
+    boards: PyReadonlyArray3<u64>,
+    meta: PyReadonlyArray2<u8>,
+    turn: PyReadonlyArray1<u32>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let b = boards.as_array();
+    let m = meta.as_array();
+    let t = turn.as_array();
+    let n = b.shape()[0];
+    if b.shape()[1] != 4 || b.shape()[2] != 12 || m.shape() != [n, META] || t.len() != n {
+        return Err(PyValueError::new_err("array shapes don't match"));
+    }
+    let mut out = Array2::<bool>::from_elem((n, NUM_ACTIONS), false);
+    for i in 0..n {
+        let words: Vec<u64> = b.slice(numpy::ndarray::s![i, .., ..]).iter().copied().collect();
+        let row: Vec<u8> = m.row(i).to_vec();
+        let s = state_from_row(&words, &row, t[i], false);
+        s.for_each_legal(&clew_core::state::NoRepetitions, |a, _| out[[i, a.index()]] = true);
+    }
+    Ok(out.into_pyarray(py).into_any())
+}
+
 /// `table[a]` is action `a` mirrored east to west (int64, NUM_ACTIONS).
 #[pyfunction]
 fn mirror_table<'py>(py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
@@ -507,6 +533,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(mirror_table, m)?)?;
     m.add_function(wrap_pyfunction!(describe_action, m)?)?;
     m.add_function(wrap_pyfunction!(probe_targets, m)?)?;
+    m.add_function(wrap_pyfunction!(legal_mask, m)?)?;
     m.add("NUM_ACTIONS", NUM_ACTIONS)?;
     m.add("NUM_PLANES", NUM_PLANES)?;
     m.add("NUM_PLANES_SINGLE", clew_core::encode::NUM_PLANES_SINGLE)?;

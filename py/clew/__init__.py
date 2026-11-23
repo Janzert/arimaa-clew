@@ -17,5 +17,6 @@ from ._core import (  # noqa: F401
     describe_action,
     encode_states,
     probe_targets,
+    legal_mask,
     mirror_table,
 )
