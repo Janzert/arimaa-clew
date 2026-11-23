@@ -52,6 +52,24 @@ pub struct SelfPlayConfig {
     pub single: bool,
     /// Rules-derived input features (experiment E10, outside strict zero).
     pub features: bool,
+    /// Search each movement turn from one root, as play does (experiment
+    /// E12): the turn's first decision gets `turn_visits_mult` times the
+    /// decision budget, and its later decisions keep the visits that
+    /// search gave them, topped up to `turn_finish_share` of the decision
+    /// budget, without root noise. Each decision's target is the visits
+    /// under its node; a turn's decisions are all recorded or none.
+    /// Setups are searched a decision at a time. Not for Gumbel search.
+    pub whole_turn: bool,
+    pub turn_visits_mult: f64,
+    pub turn_finish_share: f64,
+    /// Resignation (experiment E1): above 0, a side whose root value at
+    /// the start of its turn has meant a win chance below this for
+    /// `resign_turns` of its turns in a row resigns, except in a
+    /// `resign_check` share of games, which are played out to count how
+    /// often resigning would have been wrong. 0 is off.
+    pub resign_threshold: f32,
+    pub resign_turns: u32,
+    pub resign_check: f64,
     pub seed: u64,
 }
 
@@ -74,6 +92,12 @@ impl Default for SelfPlayConfig {
             random_mirror: true,
             single: false,
             features: false,
+            whole_turn: false,
+            turn_visits_mult: 3.0,
+            turn_finish_share: 0.25,
+            resign_threshold: 0.0,
+            resign_turns: 2,
+            resign_check: 0.1,
             seed: 1,
         }
     }
@@ -86,6 +110,9 @@ struct Decision {
     budget: u32,
     done: u32,
     prepared: bool,
+    /// Root noise and forced playouts (a full search's, but not a
+    /// whole-turn search's later decisions).
+    noise: bool,
 }
 
 /// What a game recorded about one decision, finished into a [`Record`] at
@@ -121,14 +148,29 @@ struct Slot {
     /// Finished games' records and counters, collected by the driver.
     records: Vec<Record>,
     stats: Stats,
+    /// Whether this turn is a full search ([`SelfPlayConfig::whole_turn`]).
+    turn_full: bool,
+    /// Resignation: whether this game may resign (not a check game), each
+    /// side's turns in a row below the threshold, the side that would have
+    /// resigned in a check game, and whether the game ended by resigning.
+    may_resign: bool,
+    low_turns: [u32; 2],
+    would_resign: Option<howdah_arimaa::Color>,
+    resigned: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Stats {
-    games: u64,
-    decisions: u64,
-    results: [u64; 4],
-    turns: u64,
+pub struct Stats {
+    pub games: u64,
+    pub decisions: u64,
+    pub results: [u64; 4],
+    pub turns: u64,
+    /// Games ended by resignation.
+    pub resigned: u64,
+    /// Check games in which a side would have resigned, and those of them
+    /// that side then didn't lose.
+    pub check_resigns: u64,
+    pub check_wrong: u64,
 }
 
 fn repeated_flag(game: &Game, state: &State) -> bool {
@@ -142,6 +184,8 @@ fn repeated_flag(game: &Game, state: &State) -> bool {
 
 impl Slot {
     fn new(cfg: &SelfPlayConfig, seed: u64) -> Slot {
+        let mut rng = Rng::new(seed);
+        let may_resign = cfg.resign_threshold > 0.0 && rng.uniform() >= cfg.resign_check;
         let mut game = Game::new(cfg.turn_cap);
         game.cap_score = cfg.cap_score;
         game.set_single(cfg.single);
@@ -149,7 +193,7 @@ impl Slot {
         Slot {
             game,
             tree: Tree::new(),
-            rng: Rng::new(seed),
+            rng,
             decision: None,
             pending: Vec::new(),
             root_qs: Vec::new(),
@@ -160,6 +204,11 @@ impl Slot {
             waiting: false,
             records: Vec::new(),
             stats: Stats::default(),
+            turn_full: false,
+            may_resign,
+            low_turns: [0; 2],
+            would_resign: None,
+            resigned: false,
         }
     }
 
@@ -215,9 +264,27 @@ impl Slot {
                 }
                 self.tree.no_proofs = !cfg.search.prove_wins;
                 self.tree.set_root(state, &self.game.reps, cfg.search.max_nodes);
-                let full = self.rng.uniform() < cfg.full_fraction;
-                let budget = if full { cfg.full_visits } else { cfg.fast_visits };
-                self.decision = Some(Decision { full, budget, done: 0, prepared: false });
+                let d = if cfg.whole_turn && !state.is_setup() {
+                    if state.is_turn_start() {
+                        self.turn_full = self.rng.uniform() < cfg.full_fraction;
+                    }
+                    let full = self.turn_full;
+                    let v = if full { cfg.full_visits } else { cfg.fast_visits } as f64;
+                    if state.is_turn_start() {
+                        let budget = (v * cfg.turn_visits_mult).round() as u32;
+                        Decision { full, budget, done: 0, prepared: false, noise: true }
+                    } else {
+                        let root = self.tree.root_node();
+                        let floor = (v * cfg.turn_finish_share).ceil() as u32;
+                        let budget = floor.saturating_sub(root.n).max(u32::from(!root.evaluated));
+                        Decision { full, budget, done: 0, prepared: false, noise: false }
+                    }
+                } else {
+                    let full = self.rng.uniform() < cfg.full_fraction;
+                    let budget = if full { cfg.full_visits } else { cfg.fast_visits };
+                    Decision { full, budget, done: 0, prepared: false, noise: true }
+                };
+                self.decision = Some(d);
                 continue;
             };
             if !d.prepared && self.tree.root_node().evaluated {
@@ -227,7 +294,7 @@ impl Slot {
                         if !s.is_setup() && s.steps_left < 4 { cfg.gumbel_midturn_noise } else { 1.0 };
                     self.tree.prepare_gumbel_root(&cfg.search, d.budget, noise, &mut self.rng);
                 } else {
-                    self.tree.prepare_root(&cfg.search, d.full, &mut self.rng);
+                    self.tree.prepare_root(&cfg.search, d.full && d.noise, &mut self.rng);
                 }
                 d.prepared = true;
                 self.decision = Some(d);
@@ -278,6 +345,25 @@ impl Slot {
         let state = self.game.state;
         let root = self.tree.root_node();
         let root_q = root.q;
+        if cfg.resign_threshold > 0.0 && state.is_turn_start() {
+            let c = state.side as usize;
+            if root_q < 2.0 * cfg.resign_threshold - 1.0 {
+                self.low_turns[c] += 1;
+            } else {
+                self.low_turns[c] = 0;
+            }
+            if self.low_turns[c] >= cfg.resign_turns {
+                if self.may_resign {
+                    self.resigned = true;
+                    // Ends before this decision is recorded or played, so
+                    // the game's lists stay in step.
+                    self.game.state.outcome =
+                        Some(Outcome { winner: Some(state.side.opponent()), reason: Reason::Goal });
+                    return;
+                }
+                self.would_resign.get_or_insert(state.side);
+            }
+        }
         if d.full {
             let policy = if cfg.search.gumbel {
                 self.tree.gumbel_policy_target(&cfg.search)
@@ -324,7 +410,17 @@ impl Slot {
         self.records = std::mem::take(&mut done.records);
         self.stats = done.stats;
         let outcome = done.game.state.outcome.unwrap();
-        self.stats.results[outcome.reason as usize] += 1;
+        if done.resigned {
+            self.stats.resigned += 1;
+        } else {
+            self.stats.results[outcome.reason as usize] += 1;
+        }
+        if let Some(side) = done.would_resign {
+            self.stats.check_resigns += 1;
+            if outcome.winner != Some(side.opponent()) {
+                self.stats.check_wrong += 1;
+            }
+        }
         self.stats.games += 1;
         self.stats.turns += done.game.state.turn as u64;
         let mut turn_boards = done.turn_boards;
@@ -335,6 +431,7 @@ impl Slot {
             &done.played,
             &turn_boards,
             outcome,
+            done.resigned,
             done.game.state.turn,
         );
         self.records.extend(recs);
@@ -354,6 +451,9 @@ pub struct SelfPlay {
     pub decisions: u64,
     pub results: [u64; 4],
     pub game_turns: u64,
+    pub resigned: u64,
+    pub check_resigns: u64,
+    pub check_wrong: u64,
 }
 
 impl SelfPlay {
@@ -373,6 +473,9 @@ impl SelfPlay {
             decisions: 0,
             results: [0; 4],
             game_turns: 0,
+            resigned: 0,
+            check_resigns: 0,
+            check_wrong: 0,
         }
     }
 
@@ -411,6 +514,9 @@ impl SelfPlay {
         self.games_finished = self.slots.iter().map(|s| s.stats.games).sum();
         self.decisions = self.slots.iter().map(|s| s.stats.decisions).sum();
         self.game_turns = self.slots.iter().map(|s| s.stats.turns).sum();
+        self.resigned = self.slots.iter().map(|s| s.stats.resigned).sum();
+        self.check_resigns = self.slots.iter().map(|s| s.stats.check_resigns).sum();
+        self.check_wrong = self.slots.iter().map(|s| s.stats.check_wrong).sum();
         self.results = [0; 4];
         for s in &self.slots {
             for r in 0..4 {

@@ -291,3 +291,49 @@ def test_ema_decay_warms_up_to_its_limit():
     assert abs(ema_decay(0.9998, 1000, 10) - 1001 / 1010) < 1e-12
     assert ema_decay(0.9998, 10**6, 10) == 0.9998
     assert ema_decay(0.9998, 0, 0) == 0.9998
+
+
+def play_out(sp, n_games):
+    parts = []
+    while sp.stats()["games"] < n_games:
+        x = sp.fill_batch()
+        sp.submit(np.zeros((len(x), clew.NUM_ACTIONS), np.float32), np.zeros(len(x), np.float32))
+        r = sp.take_records()
+        if len(r["z"]):
+            parts.append(r)
+    from clew.data import _concat
+
+    return _concat(parts)
+
+
+def test_resignation_ends_games_and_check_games_count_it(tmp_path):
+    # A threshold of 1 makes every turn look lost: with resign_turns=1 each
+    # side resigns at its first movement turn.
+    sp = clew.SelfPlay(games=4, full_visits=8, fast_visits=4, turn_cap=60, seed=4,
+                       resign_threshold=1.0, resign_turns=1, resign_check=0.0)
+    r = play_out(sp, 6)
+    st = sp.stats()
+    assert st["resigned"] == st["games"] and sum(st["results"]) == 0
+    assert (r["meta"][:, 4] == 255).all() and (r["z"] != 0).all()
+    save_shard(str(tmp_path / "000000.npz"), r)
+    w = Window(str(tmp_path))
+    w.load(len(r["z"]))
+    b = make_batch(w, 32, np.random.default_rng(0), "cpu")
+    assert (b["reason"] == -100).all()
+    # Played out instead, every game counts as a would-be resignation.
+    sp = clew.SelfPlay(games=4, full_visits=8, fast_visits=4, turn_cap=60, seed=4,
+                       resign_threshold=1.0, resign_turns=1, resign_check=1.0)
+    play_out(sp, 6)
+    st = sp.stats()
+    assert st["resigned"] == 0 and st["check_resigns"] == st["games"] >= 6
+    assert 0 <= st["check_wrong"] <= st["check_resigns"]
+
+
+def test_whole_turn_self_play_records_every_decision_of_a_full_turn():
+    sp = clew.SelfPlay(games=4, full_visits=16, fast_visits=4, turn_cap=40, seed=6, whole_turn=True,
+                       full_fraction=0.5)
+    r = play_out(sp, 6)
+    assert len(r["z"]) > 20
+    # Records one step or more into a turn come from the turn's search.
+    assert (r["meta"][:, 0] < 4).any()
+    assert np.isfinite(r["policy_p"]).all()

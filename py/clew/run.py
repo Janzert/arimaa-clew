@@ -140,10 +140,11 @@ def pass_after_one_step(recs):
 
 
 def combined_stats(sps):
-    out = {"games": 0, "evals": 0, "decisions": 0, "turns": 0, "results": [0, 0, 0, 0]}
+    out = {"games": 0, "evals": 0, "decisions": 0, "turns": 0, "results": [0, 0, 0, 0],
+           "resigned": 0, "check_resigns": 0, "check_wrong": 0}
     for sp in sps:
         st = sp.stats()
-        for k in ("games", "evals", "decisions", "turns"):
+        for k in ("games", "evals", "decisions", "turns", "resigned", "check_resigns", "check_wrong"):
             out[k] += st[k]
         out["results"] = [a + b for a, b in zip(out["results"], st["results"])]
     return out
@@ -289,6 +290,9 @@ def main(argv=None):
             "mean_turns": (stats["turns"] - before["turns"]) / game_n,
             "games_this_gen": game_n,
             "pass_after_one": pass_share,
+            "resigned": stats["resigned"] - before["resigned"],
+            "check_resigns": stats["check_resigns"] - before["check_resigns"],
+            "check_wrong": stats["check_wrong"] - before["check_wrong"],
             "loss": terms_avg,
         }
         ledger.write(json.dumps(entry) + "\n")

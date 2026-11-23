@@ -43,7 +43,9 @@ def losses(out, batch, w: LossWeights):
     terms["value"] = F.mse_loss(torch.tanh(out["value"]), batch["value"])
     terms["stv"] = F.mse_loss(out["stv"], batch["stv"])
     terms["turns_left"] = F.huber_loss(out["turns_left"], batch["turns_left"] / TURNS_LEFT_SCALE)
-    terms["reason"] = F.cross_entropy(out["reason"], batch["reason"])
+    known = batch["reason"] >= 0
+    terms["reason"] = (F.cross_entropy(out["reason"][known], batch["reason"][known]) if known.any()
+                       else out["reason"].sum() * 0.0)
     terms["losses"] = F.mse_loss(out["losses"], batch["losses"])
     terms["future"] = F.cross_entropy(out["future"].flatten(2), batch["future"])
     terms["final"] = F.cross_entropy(out["final"].flatten(2), batch["final"])

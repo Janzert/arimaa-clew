@@ -189,7 +189,8 @@ def make_batch(window, batch_size, rng, device, q_mix=0.5, single=False, mirror_
         "value": t(value),
         "stv": t(d["stv"][idx]),
         "turns_left": t(d["turns_left"][idx]),
-        "reason": t(meta[:, 4].astype(np.int64), torch.int64),
+        # 255 (a resigned game: reason unknown) is no target.
+        "reason": t(np.where(meta[:, 4] == 255, -100, meta[:, 4].astype(np.int64)), torch.int64),
         "losses": t(d["losses"][idx].astype(np.float32)),
         "future": t(unpack_board(d["future"][idx], mir), torch.int64),
         "final": t(unpack_board(d["final"][idx], mir), torch.int64),

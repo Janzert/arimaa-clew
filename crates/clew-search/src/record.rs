@@ -36,7 +36,7 @@ pub struct Record {
     pub final_board: Board,
     /// Pieces lost by the time of `future`, by (us, them) × kind.
     pub losses: [u8; 2 * NKINDS],
-    /// 0 goal, 1 elimination, 2 immobilization, 3 cap.
+    /// 0 goal, 1 elimination, 2 immobilization, 3 cap, 255 resigned.
     pub reason: u8,
     /// The opponent's first action after this turn, in its frame; -1 if none.
     pub opp_action: i32,
@@ -54,6 +54,7 @@ pub fn finish_records(
     played: &[(u16, Color, u32)],
     turn_boards: &[(Board, Color)],
     outcome: Outcome,
+    resigned: bool,
     final_turn: u32,
 ) -> Vec<Record> {
     let mean_surprise = if pending.is_empty() {
@@ -116,11 +117,16 @@ pub fn finish_records(
                 future,
                 final_board,
                 losses,
-                reason: match outcome.reason {
-                    Reason::Goal => 0,
-                    Reason::Elimination => 1,
-                    Reason::Immobilization => 2,
-                    Reason::Cap => 3,
+                // A resigned game's reason is unknown (255: no target).
+                reason: if resigned {
+                    255
+                } else {
+                    match outcome.reason {
+                        Reason::Goal => 0,
+                        Reason::Elimination => 1,
+                        Reason::Immobilization => 2,
+                        Reason::Cap => 3,
+                    }
                 },
                 opp_action,
                 weight,
