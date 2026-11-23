@@ -5,6 +5,8 @@
 //! [`records_to_dict`]); the encoder turns their stored states back into
 //! input planes, so training and self-play share one encoder.
 
+mod concepts;
+
 use clew_core::board::{Board, NKINDS};
 use clew_core::encode::{NUM_PLANES, encode};
 use clew_core::state::{Phase, State};
@@ -511,6 +513,87 @@ fn legal_mask<'py>(
     Ok(out.into_pyarray(py).into_any())
 }
 
+/// Strategic concept labels for stored states (as for `encode_states`;
+/// see `concepts.rs` for the definitions), as a dict of uint8 (n, 64)
+/// arrays in each state's own frame (`hostage`, `holder`, `defender`,
+/// `framed`, `pinned`, `framer`, `blockade`, `blockader`, `moves_now`,
+/// `confinement`, `escape`, `reach`, `tied`) and int8 (n, 2)
+/// `strongest_free` (kind, or -1, for the side to move and the other).
+/// `strict` adds the rescue search for the strict hostage tier. Setup
+/// states get zeros.
+#[pyfunction]
+#[pyo3(signature = (boards, meta, turn, strict = true, threads = 4))]
+fn concept_labels<'py>(
+    py: Python<'py>,
+    boards: PyReadonlyArray3<u64>,
+    meta: PyReadonlyArray2<u8>,
+    turn: PyReadonlyArray1<u32>,
+    strict: bool,
+    threads: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let b = boards.as_array();
+    let m = meta.as_array();
+    let t = turn.as_array();
+    let n = b.shape()[0];
+    if b.shape()[1] != 4 || b.shape()[2] != 12 || m.shape() != [n, META] || t.len() != n {
+        return Err(PyValueError::new_err("array shapes don't match"));
+    }
+    let states: Vec<Option<Board>> = (0..n)
+        .map(|i| {
+            let words: Vec<u64> = b.slice(numpy::ndarray::s![i, .., ..]).iter().copied().collect();
+            let row: Vec<u8> = m.row(i).to_vec();
+            let s = state_from_row(&words, &row, t[i], false);
+            (!s.is_setup()).then_some(s.board)
+        })
+        .collect();
+    let threads = threads.clamp(1, 8);
+    let chunk = n.div_ceil(threads).max(1);
+    let mut out: Vec<concepts::Labels> = vec![concepts::Labels::default(); n];
+    std::thread::scope(|sc| {
+        for (src, dst) in states.chunks(chunk).zip(out.chunks_mut(chunk)) {
+            sc.spawn(move || {
+                for (s, d) in src.iter().zip(dst.iter_mut()) {
+                    if let Some(board) = s {
+                        *d = concepts::labels(board, strict);
+                    }
+                }
+            });
+        }
+    });
+    let dict = PyDict::new(py);
+    macro_rules! plane {
+        ($name:ident) => {{
+            let mut a = Array2::<u8>::zeros((n, 64));
+            for (i, l) in out.iter().enumerate() {
+                for sq in 0..64 {
+                    a[[i, sq]] = l.$name[sq];
+                }
+            }
+            dict.set_item(stringify!($name), a.into_pyarray(py))?;
+        }};
+    }
+    plane!(hostage);
+    plane!(holder);
+    plane!(defender);
+    plane!(framed);
+    plane!(pinned);
+    plane!(framer);
+    plane!(blockade);
+    plane!(blockader);
+    plane!(moves_now);
+    plane!(confinement);
+    plane!(escape);
+    plane!(reach);
+    plane!(tied);
+    let mut sf = Array2::<i8>::zeros((n, 2));
+    for (i, l) in out.iter().enumerate() {
+        sf[[i, 0]] = l.strongest_free[0];
+        sf[[i, 1]] = l.strongest_free[1];
+    }
+    dict.set_item("strongest_free", sf.into_pyarray(py))?;
+    Ok(dict)
+}
+
 /// `table[a]` is action `a` mirrored east to west (int64, NUM_ACTIONS).
 #[pyfunction]
 fn mirror_table<'py>(py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
@@ -534,6 +617,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(describe_action, m)?)?;
     m.add_function(wrap_pyfunction!(probe_targets, m)?)?;
     m.add_function(wrap_pyfunction!(legal_mask, m)?)?;
+    m.add_function(wrap_pyfunction!(concept_labels, m)?)?;
     m.add("NUM_ACTIONS", NUM_ACTIONS)?;
     m.add("NUM_PLANES", NUM_PLANES)?;
     m.add("NUM_PLANES_SINGLE", clew_core::encode::NUM_PLANES_SINGLE)?;
