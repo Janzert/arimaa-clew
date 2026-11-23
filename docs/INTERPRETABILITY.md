@@ -101,7 +101,7 @@ The positions are 356,465: the 181,864 self-play positions of the first
 probes, and 174,601 turn starts from human and engine games, a fifth of
 those games held out. The second set is there because blockades and
 frames are rare in self-play. Per position, camel and elephant
-blockades (full or near) come up 0.011 times in self-play against 0.096
+blockades (full or near) come up 0.014 times in self-play against 0.096
 in the human and engine games, and frames 0.049 against 0.102.
 
 | concept | input | untrained | 1e16 | 1e17 | 3e17 | 9e17 | 9e17 trunk |
@@ -153,5 +153,5 @@ What it shows:
   are where the value head disagrees most with a search engine on human
   games. Yet the trunk marks them as well as anything here, so the gap
   is in what the value makes of a blockade, not in seeing it. Blockades
-  are about 9 times rarer in self-play than in human games, which would
+  are about 7 times rarer in self-play than in human games, which would
   leave the value few examples to learn their worth from.
