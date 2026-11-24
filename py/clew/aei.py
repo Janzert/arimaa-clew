@@ -31,7 +31,9 @@ playouts its time allows (1 only when it can't change at all), and
 ``time_factor`` (1 by default) multiplies a move's planned time, to spend
 what that saves; the turn's limits still hold. ``reserve_share`` (0.05
 by default) is the share of the reserve a move plans to spend (before
-``time_factor``). Setups keep both at their defaults.
+``time_factor``). ``reserve_floor`` (seconds, 0 by default) is reserve a
+move plans to keep, for lag the engine can't see (a server's slow sends);
+with no move time it does nothing. Setups keep all three at their defaults.
 With visits 0 and no time control, a turn gets ``FALLBACK_VISITS``. Searches stop at their own deadline;
 ``stop`` is accepted and ignored.
 
@@ -117,6 +119,7 @@ class Aei:
         self.setup_minimum = 0.0
         self.time_factor = 1.0
         self.reserve_share = RESERVE_SHARE
+        self.reserve_floor = 0.0
         self.tc = {}
         self.evals = 0
         # Lines read but not yet handled (None at the end of input), so a
@@ -159,8 +162,11 @@ class Aei:
         with no time a move (reserve only, such as 0s/40s) still gets its
         share of the reserve. A setup's move time is at least ``tcsetup``
         (or ``setup_minimum``, if more), which a turn time limit doesn't cut
-        short. Out of a setup, when what's left would overflow ``tcmax``,
-        the turn uses at least enough that it doesn't. The turn never goes
+        short. Out of a setup, with ``reserve_floor`` above 0 and move time,
+        a move plans to leave at least that much reserve (once the reserve is
+        under it, no more than its move time). Out of a setup, when what's
+        left would overflow ``tcmax``, the turn uses at least enough that it
+        doesn't. The turn never goes
         past the most it can take (move time and reserve, and the turn
         limit), less a margin for lag. As ``turn_seconds`` in clew-engine."""
         setup = max(self.tc.get("tcsetup", 0.0), self.setup_minimum) if self.engine.in_setup() else 0.0
@@ -173,14 +179,19 @@ class Aei:
         move = max(move_time, setup)
         used = self.tc.get("moveused", 0.0)
         if self.engine.in_setup():
-            factor, share = 1.0, RESERVE_SHARE
+            factor, share, floor = 1.0, RESERVE_SHARE, 0.0
         else:
-            factor, share = self.time_factor, self.reserve_share
+            factor, share, floor = self.time_factor, self.reserve_share, self.reserve_floor
         budget = (move * (1.0 - 0.15 * banked) + reserve * share) * factor - used
         turntime = self.tc.get("tcturntime", 0.0)
         if turntime > 0:
             budget = min(budget, max(turntime, setup) * 0.85)
         budget -= 0.3
+        # Out of a setup, with move time, keep ``floor`` seconds of the
+        # reserve back for lag the engine can't see: plan no more of the
+        # reserve than what's above it.
+        if setup <= 0 and move_time > 0 and floor > 0:
+            budget = min(budget, move_time + max(reserve - floor, 0.0) - used)
         # Unused setup time is never banked, so only a move can overflow.
         reserve_max = self.tc.get("tcmax", 0.0)
         if setup <= 0 and reserve_max > 0 and banked > 0:
@@ -294,6 +305,8 @@ class Aei:
                         self.time_factor = float(value)
                     elif name == "reserve_share":
                         self.reserve_share = float(value)
+                    elif name == "reserve_floor":
+                        self.reserve_floor = float(value)
                     elif name in TIME_OPTIONS:
                         self.tc[name] = float(value or 0)
                 elif cmd == "makemove":

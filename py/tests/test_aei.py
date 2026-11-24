@@ -160,6 +160,19 @@ def test_turn_time_follows_tcmax_tcpercent_and_the_hard_limit(capsys):
     assert close(at(tcmove=2.0, greserve=30.0), 1.7 - 0.3)
     a.reserve_share = 2.0
     assert close(at(tcmove=2.0, greserve=30.0), 32.0 - 0.5), "within the limits"
+    a.reserve_share = 0.05
+    a.time_factor = 1.5
+    a.reserve_floor = 5.0
+    assert close(at(tcmove=10.0, greserve=3.0), 10.0), "the reserve floor: the move time alone"
+    assert close(at(tcmove=10.0, greserve=8.0), 13.0), "what's above the floor"
+    assert close(at(tcmove=10.0, greserve=20.0), 9.5 * 1.5 - 0.3), "well above it, the plan"
+    assert close(at(tcmove=10.0, greserve=3.0, moveused=4.0), 6.0)
+    a.reserve_floor = 50.0
+    a.time_factor = 1.0
+    assert close(at(tcmove=0.0, greserve=40.0), 2.0 - 0.3), "no move time, no floor"
+    a.reserve_floor = 0.0
+    a.time_factor = 1.5
+    assert close(at(tcmove=10.0, greserve=3.0), 13.0 - 1.3), "no floor"
 
 
 def test_early_stop_and_time_factor_are_options(capsys):
@@ -168,11 +181,12 @@ def test_early_stop_and_time_factor_are_options(capsys):
     a.tc.update(tcmove=20.0, greserve=60.0)
     a.time_factor = 3.0
     a.reserve_share = 0.5
+    a.reserve_floor = 100.0
     assert abs(a.turn_seconds() - (17.0 + 3.0 - 0.3)) < 1e-9, "not in a setup"
     import io
 
-    a.run(io.StringIO("setoption name time_factor value 2\nsetoption name early_stop value 0.5\nsetoption name reserve_share value 0.1\nquit\n"))
-    assert a.time_factor == 2.0 and a.reserve_share == 0.1
+    a.run(io.StringIO("setoption name time_factor value 2\nsetoption name early_stop value 0.5\nsetoption name reserve_share value 0.1\nsetoption name reserve_floor value 10\nquit\n"))
+    assert a.time_factor == 2.0 and a.reserve_share == 0.1 and a.reserve_floor == 10.0
 
 
 def after_setups(capsys, a):
