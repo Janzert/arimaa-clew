@@ -173,6 +173,22 @@ def test_turn_time_follows_tcmax_tcpercent_and_the_hard_limit(capsys):
     a.reserve_floor = 0.0
     a.time_factor = 1.5
     assert close(at(tcmove=10.0, greserve=3.0), 13.0 - 1.3), "no floor"
+    a.time_factor = 1.0
+    a.reserve_share = 0.1
+    a.decided_share = 0.0
+    side = a.engine.side_to_move()
+    other = "s" if side == "g" else "g"
+    a.last_value = {side: 0.95}
+    assert close(at(tcmove=2.0, greserve=30.0), 1.7 - 0.3), "decided: the decided share"
+    a.last_value = {side: -0.95}
+    assert close(at(tcmove=2.0, greserve=30.0), 1.7 - 0.3), "decided either way"
+    a.last_value = {side: 0.5}
+    assert close(at(tcmove=2.0, greserve=30.0), 1.7 + 3.0 - 0.3), "undecided: the usual share"
+    a.last_value = {other: 0.95}
+    assert close(at(tcmove=2.0, greserve=30.0), 1.7 + 3.0 - 0.3), "the other side's search doesn't count"
+    a.decided_share = -1.0
+    a.last_value = {side: 0.95}
+    assert close(at(tcmove=2.0, greserve=30.0), 1.7 + 3.0 - 0.3), "off by default"
 
 
 def test_early_stop_and_time_factor_are_options(capsys):
@@ -185,8 +201,9 @@ def test_early_stop_and_time_factor_are_options(capsys):
     assert abs(a.turn_seconds() - (17.0 + 3.0 - 0.3)) < 1e-9, "not in a setup"
     import io
 
-    a.run(io.StringIO("setoption name time_factor value 2\nsetoption name early_stop value 0.5\nsetoption name reserve_share value 0.1\nsetoption name reserve_floor value 10\nquit\n"))
+    a.run(io.StringIO("setoption name time_factor value 2\nsetoption name early_stop value 0.5\nsetoption name reserve_share value 0.1\nsetoption name reserve_floor value 10\nsetoption name decided_share value 0.01\nsetoption name decided_value value 0.95\nquit\n"))
     assert a.time_factor == 2.0 and a.reserve_share == 0.1 and a.reserve_floor == 10.0
+    assert a.decided_share == 0.01 and a.decided_value == 0.95
 
 
 def after_setups(capsys, a):

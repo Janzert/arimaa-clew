@@ -33,7 +33,11 @@ what that saves; the turn's limits still hold. ``reserve_share`` (0.05
 by default) is the share of the reserve a move plans to spend (before
 ``time_factor``). ``reserve_floor`` (seconds, 0 by default) is reserve a
 move plans to keep, for lag the engine can't see (a server's slow sends);
-with no move time it does nothing. Setups keep all three at their defaults.
+with no move time it does nothing. ``decided_share`` (off by default, -1)
+is the share a move plans instead once the game looks decided: when the
+engine's last search for this side ended at a value of at least
+``decided_value`` (0.9 by default) either way. Setups keep all of these at
+their defaults.
 With visits 0 and no time control, a turn gets ``FALLBACK_VISITS``. Searches stop at their own deadline;
 ``stop`` is accepted and ignored.
 
@@ -75,6 +79,19 @@ FALLBACK_VISITS = 3200
 # The share of the reserve a move plans to spend, unless ``reserve_share``
 # says otherwise (as in clew-engine).
 RESERVE_SHARE = 0.05
+# How far from even the last search's value must be for ``decided_share``
+# to apply, unless ``decided_value`` says otherwise (as in clew-engine).
+DECIDED_VALUE = 0.9
+
+
+def planned_share(share, decided, threshold, value):
+    """The share of the reserve a move plans: ``decided`` (when 0 or more)
+    once ``value``, this side's last search's, is at least ``threshold``
+    from even either way, else ``share`` (also with no search yet). As
+    ``planned_share`` in clew-engine."""
+    if value is not None and decided >= 0 and abs(value) >= threshold:
+        return decided
+    return share
 
 
 def say(line):
@@ -120,6 +137,11 @@ class Aei:
         self.time_factor = 1.0
         self.reserve_share = RESERVE_SHARE
         self.reserve_floor = 0.0
+        self.decided_share = -1.0
+        self.decided_value = DECIDED_VALUE
+        # The value each side's last search by ``go`` ended at, for that
+        # side (none since ``newgame`` or ``setposition``).
+        self.last_value = {}
         self.tc = {}
         self.evals = 0
         # Lines read but not yet handled (None at the end of input), so a
@@ -181,7 +203,8 @@ class Aei:
         if self.engine.in_setup():
             factor, share, floor = 1.0, RESERVE_SHARE, 0.0
         else:
-            factor, share, floor = self.time_factor, self.reserve_share, self.reserve_floor
+            share = planned_share(self.reserve_share, self.decided_share, self.decided_value, self.last_value.get(side))
+            factor, floor = self.time_factor, self.reserve_floor
         budget = (move * (1.0 - 0.15 * banked) + reserve * share) * factor - used
         turntime = self.tc.get("tcturntime", 0.0)
         if turntime > 0:
@@ -207,9 +230,11 @@ class Aei:
         visits = self.visits
         if visits <= 0:
             visits = self.max_visits if seconds > 0 else FALLBACK_VISITS
+        side = self.engine.side_to_move()
         move, q, playouts = self.engine.search_turn(
             self.evaluate, visits, seconds, self.setup_visits, self.batch
         )
+        self.last_value[side] = q
         say_value(q)
         say(f"log playouts {playouts}, value {q:+.3f}")
         say(f"bestmove {move}")
@@ -274,10 +299,12 @@ class Aei:
                     say("readyok")
                 elif cmd == "newgame":
                     self.engine.new_game()
+                    self.last_value = {}
                 elif cmd == "setposition":
                     # The board's empty squares are spaces: keep them as sent.
                     _, side, board = line.strip().split(None, 2)
                     self.engine.set_position(side, board)
+                    self.last_value = {}
                 elif cmd == "setoption":
                     name = args[1] if len(args) > 1 else ""
                     value = args[3] if len(args) > 3 else ""
@@ -307,6 +334,10 @@ class Aei:
                         self.reserve_share = float(value)
                     elif name == "reserve_floor":
                         self.reserve_floor = float(value)
+                    elif name == "decided_share":
+                        self.decided_share = float(value)
+                    elif name == "decided_value":
+                        self.decided_value = float(value)
                     elif name in TIME_OPTIONS:
                         self.tc[name] = float(value or 0)
                 elif cmd == "makemove":

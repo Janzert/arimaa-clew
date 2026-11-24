@@ -30,7 +30,11 @@
 //! share of the reserve a move plans to spend (before `time_factor`).
 //! `reserve_floor` (seconds, 0 by default) is reserve a move plans to
 //! keep, for lag the engine can't see (a server's slow sends); with no
-//! move time it does nothing. Setups keep all three at their defaults. Only the defaults of `visits` and `setup_visits`
+//! move time it does nothing. `decided_share` (off by default, -1) is
+//! the share a move plans instead once the game looks decided: when the
+//! engine's last search for this side (its previous turn) ended at a value
+//! of at least `decided_value` (0.9 by default) either way. Setups keep
+//! all of these at their defaults. Only the defaults of `visits` and `setup_visits`
 //! differ from Python's (1600 and 65536 there).
 //!
 //! With `visits` 0 and no time control, `go` analyses (this engine only,
@@ -199,6 +203,15 @@ struct Aei {
     /// Seconds of reserve a move plans to keep (`reserve_floor`, 0 by
     /// default), for a server's lag.
     reserve_floor: f64,
+    /// The share of the reserve a move plans once the game looks decided
+    /// (`decided_share`; below 0, the default, is off).
+    decided_share: f64,
+    /// How far from even the last search's value must be for that
+    /// (`decided_value`, 0.9 by default).
+    decided_value: f64,
+    /// The value each side's last search by `go` ended at, for that side,
+    /// gold's then silver's (none since `newgame` or `setposition`).
+    last_value: [Option<f32>; 2],
     tc: HashMap<String, f64>,
     input: Input,
 }
@@ -290,7 +303,11 @@ impl Aei {
         let (factor, share, floor) = if in_setup {
             (1.0, RESERVE_SHARE, 0.0)
         } else {
-            (self.time_factor, self.reserve_share, self.reserve_floor)
+            // This side's own last search says how decided its move is (an
+            // engine can be asked to play both sides).
+            let value = self.last_value[side_index(self.player.side_to_move())];
+            let share = planned_share(self.reserve_share, self.decided_share, self.decided_value, value);
+            (self.time_factor, share, self.reserve_floor)
         };
         turn_seconds(&self.tc, self.player.side_to_move(), setup, factor, share, floor)
     }
@@ -301,6 +318,7 @@ impl Aei {
             return self.analyse();
         }
         let visits = if self.visits == 0 { self.max_visits } else { self.visits };
+        let side = self.player.side_to_move();
         let t0 = Instant::now();
         let input = &mut self.input;
         let mut stopped = false;
@@ -316,6 +334,7 @@ impl Aei {
             },
         )?;
         let secs = t0.elapsed().as_secs_f64();
+        self.last_value[side_index(side)] = Some(r.value);
         say_value(r.value);
         say(&format!(
             "log playouts {} (root had {}), value {:+.3}, {:.0} evals/s",
@@ -396,12 +415,16 @@ impl Aei {
                 say("aeiok");
             }
             "isready" => say("readyok"),
-            "newgame" => self.player.new_game(),
+            "newgame" => {
+                self.player.new_game();
+                self.last_value = [None; 2];
+            }
             "setposition" => {
                 let side = args.first().ok_or("setposition needs a side")?;
                 // The board as sent: its spaces are empty squares.
                 let board = line.find('[').map_or("", |i| line[i..].trim_end());
                 self.player.set_position(side, board)?;
+                self.last_value = [None; 2];
             }
             "setoption" => {
                 let name = args.get(1).copied().unwrap_or("");
@@ -435,6 +458,14 @@ impl Aei {
                     }
                     "reserve_floor" => {
                         self.reserve_floor =
+                            value.parse().map_err(|_| format!("{name}: not a number: {value}"))?;
+                    }
+                    "decided_share" => {
+                        self.decided_share =
+                            value.parse().map_err(|_| format!("{name}: not a number: {value}"))?;
+                    }
+                    "decided_value" => {
+                        self.decided_value =
                             value.parse().map_err(|_| format!("{name}: not a number: {value}"))?;
                     }
                     "whole_setup" => self.player.whole_setup = boolean(name, value)?,
@@ -478,6 +509,25 @@ fn setup_minimum(tc: &HashMap<String, f64>, option: f64) -> f64 {
 /// The share of the reserve a move plans to spend, unless
 /// `reserve_share` says otherwise.
 const RESERVE_SHARE: f64 = 0.05;
+
+/// How far from even (either way) the last search's value must be for
+/// `decided_share` to apply, unless `decided_value` says otherwise.
+const DECIDED_VALUE: f64 = 0.9;
+
+/// 0 for gold (`g`), 1 for silver.
+fn side_index(side: &str) -> usize {
+    usize::from(side != "g")
+}
+
+/// The share of the reserve a move plans: `decided` (when 0 or more) once
+/// `value`, this side's last search's, is at least `threshold` from
+/// even either way, and `share` otherwise (or with no search yet).
+fn planned_share(share: f64, decided: f64, threshold: f64, value: Option<f32>) -> f64 {
+    match value {
+        Some(v) if decided >= 0.0 && v.abs() >= threshold as f32 => decided,
+        _ => share,
+    }
+}
 
 /// A turn's time from the time-control options `tc`, for `side` (`g` or
 /// `s`), with `setup_minimum` the least move time this turn gets (0
@@ -626,6 +676,9 @@ fn run_aei(a: &Args) -> Result<(), String> {
         time_factor: 1.0,
         reserve_share: RESERVE_SHARE,
         reserve_floor: 0.0,
+        decided_share: -1.0,
+        decided_value: DECIDED_VALUE,
+        last_value: [None; 2],
         tc: HashMap::new(),
         input: Input { lines: rx, queued: VecDeque::new(), quit: false },
     };
@@ -824,6 +877,18 @@ mod tests {
         assert!(close(turn_seconds(&usual, "g", 0.0, 1.0, 0.0, 0.0), 1.7 - 0.3));
         // Still within what the turn has.
         assert!(close(turn_seconds(&usual, "g", 0.0, 1.0, 2.0, 0.0), 32.0 - 0.5));
+    }
+
+    #[test]
+    fn a_decided_game_plans_the_decided_share() {
+        // Off by default (below 0): always the usual share.
+        assert_eq!(planned_share(0.08, -1.0, 0.9, Some(0.99)), 0.08);
+        // On: the decided share at 0.9 or more either way.
+        assert_eq!(planned_share(0.08, 0.01, 0.9, Some(0.95)), 0.01);
+        assert_eq!(planned_share(0.08, 0.01, 0.9, Some(-0.9)), 0.01);
+        assert_eq!(planned_share(0.08, 0.01, 0.9, Some(0.85)), 0.08);
+        // No search yet this game.
+        assert_eq!(planned_share(0.08, 0.01, 0.9, None), 0.08);
     }
 
     #[test]
