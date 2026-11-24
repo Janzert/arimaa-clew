@@ -330,9 +330,7 @@ fn confinement(board: &Board, x: usize, k: usize) -> (u64, u32, u32) {
         }
         if empty & b != 0 {
             Some(1)
-        } else if board.occ[US] & movers & b != 0 {
-            Some(2)
-        } else if weaker & b != 0 && neighbors(b) & empty != 0 {
+        } else if board.occ[US] & movers & b != 0 || (weaker & b != 0 && neighbors(b) & empty != 0) {
             Some(2)
         } else {
             None
@@ -358,12 +356,10 @@ fn confinement(board: &Board, x: usize, k: usize) -> (u64, u32, u32) {
             }
         }
     }
-    let target = (CENTRE | bits(!0).filter(|&s| manhattan(s, x) >= 3).fold(0u64, |a, s| a | 1u64 << s)) & !(1u64 << x);
-    let escape = if CENTRE >> x & 1 != 0 {
-        0
-    } else {
-        bits(target).map(|s| dist[s]).min().unwrap_or(u32::MAX)
-    };
+    let target =
+        (CENTRE | bits(!0).filter(|&s| manhattan(s, x) >= 3).fold(0u64, |a, s| a | 1u64 << s)) & !(1u64 << x);
+    let escape =
+        if CENTRE >> x & 1 != 0 { 0 } else { bits(target).map(|s| dist[s]).min().unwrap_or(u32::MAX) };
     let reach = (0..64).filter(|&s| dist[s] <= 4).count() as u32;
     (region, escape, reach)
 }
@@ -459,9 +455,8 @@ fn label_frame(board: &Board, l: &mut Labels, m: impl Fn(usize) -> usize, strict
             l.reach[mx] = reach.min(255) as u8;
             let empty = !board.all();
             let weaker = board.weaker_enemies(US, k);
-            let open = bits(neighbors(1u64 << x)).any(|n| {
-                empty >> n & 1 != 0 || (weaker >> n & 1 != 0 && neighbors(1u64 << n) & empty != 0)
-            });
+            let open = bits(neighbors(1u64 << x))
+                .any(|n| empty >> n & 1 != 0 || (weaker >> n & 1 != 0 && neighbors(1u64 << n) & empty != 0));
             let full = TRAPS >> x & 1 == 0 && !open && !can_leave(board, x, k);
             // Walls: sides that are off the board or held by an enemy it
             // can't push away.
@@ -498,10 +493,8 @@ pub fn labels(board: &Board, strict: bool) -> Labels {
         l.tied[sq] = tied as u8;
     }
     for c in 0..2 {
-        l.strongest_free[c] = (0..NKINDS)
-            .rev()
-            .find(|&k| bits(board.bb[c][k]).any(|s| l.tied[s] == 0))
-            .map_or(-1, |k| k as i8);
+        l.strongest_free[c] =
+            (0..NKINDS).rev().find(|&k| bits(board.bb[c][k]).any(|s| l.tied[s] == 0)).map_or(-1, |k| k as i8);
     }
     l
 }

@@ -1,6 +1,6 @@
 from clew import concept_labels
 
-from tests.test_probe import position
+from test_probe import position
 
 R, C, D, H, M, E = range(6)
 US, THEM = 0, 1
