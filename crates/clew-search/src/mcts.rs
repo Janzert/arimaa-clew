@@ -230,12 +230,25 @@ impl Tree {
         self.root = self.node_for(state);
         // The node may come from a transposition with a different history,
         // and the game's history has grown since it was expanded: drop
-        // edges the repetition rule now forbids.
+        // edges the repetition rule now forbids. That goes for a proven
+        // node too (one proven in an earlier turn's search), whose proof
+        // may rest on an edge that's gone: it is searched again.
         let root = &mut self.nodes[self.root as usize];
         root.state = state;
-        if root.evaluated && root.terminal.is_none() {
+        if root.evaluated && state.terminal_value().is_none() {
             let legal: Vec<Action> = state.legal_actions(reps).into_iter().map(|(a, _)| a).collect();
+            let before = root.edges.len();
             root.edges.retain(|e| legal.contains(&e.action));
+            if root.edges.len() < before && root.terminal.is_some() {
+                root.terminal = None;
+                if root.edges.is_empty() {
+                    // Every continuation is closed off: a loss, as in expand.
+                    root.terminal = Some(-1.0);
+                    root.u = -1.0;
+                    root.q = -1.0;
+                    root.turns = 0.0;
+                }
+            }
         }
         if self.nodes.len() > max_nodes {
             self.prune();
@@ -847,7 +860,44 @@ fn set_priors(edges: &mut [Edge], temp: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clew_core::{Game, NUM_ACTIONS};
+    use clew_core::{Game, NUM_ACTIONS, NoRepetitions};
+
+    /// Every position has stood twice: no turn may end anywhere.
+    struct AllRepeated;
+
+    impl Repetitions for AllRepeated {
+        fn count(&self, _key: u64) -> u32 {
+            2
+        }
+    }
+
+    /// A node proven in an earlier search, reused as the root after the
+    /// history grew, loses its now-illegal edges and its proof with them.
+    #[test]
+    fn a_reused_proven_root_drops_edges_the_history_forbids() {
+        use clew_core::convert::from_position;
+        use howdah_arimaa::{Color, Position};
+        let ranks =
+            ["      r ", "        ", "        ", "        ", "    e   ", "        ", "        ", "     ERR"];
+        let pos = Position::from_short_string(Color::Gold, &format!("[{}]", ranks.concat())).unwrap();
+        let start = State::at_turn_start(from_position(&pos), Color::Gold);
+        // One step into the turn, so passing ends it.
+        let (_, mid) =
+            start.legal_actions(&NoRepetitions).into_iter().find(|(a, _)| *a != Action::Pass).unwrap();
+        let cfg = SearchConfig::default();
+        let mut tree = Tree::new();
+        tree.set_root(mid, &NoRepetitions, cfg.max_nodes);
+        assert!(matches!(tree.playout(&NoRepetitions, &cfg), Playout::Evaluate(_)));
+        tree.expand(&NoRepetitions, &vec![0.0; NUM_ACTIONS], 0.0);
+        assert!(tree.root_node().edges.iter().any(|e| e.action == Action::Pass));
+        let root = tree.root as usize;
+        tree.nodes[root].terminal = Some(1.0);
+        tree.set_root(mid, &AllRepeated, cfg.max_nodes);
+        let root = tree.root_node();
+        assert!(root.edges.iter().all(|e| e.action != Action::Pass), "pass would end on a third repetition");
+        assert!(!root.edges.is_empty());
+        assert_eq!(root.terminal, None, "the proof may have used the pass");
+    }
 
     /// Gathered batches with virtual loss: distinct leaves per batch, visit
     /// counts that add up, and the same goal found.
