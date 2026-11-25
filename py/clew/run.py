@@ -29,7 +29,18 @@ from .train import LossWeights, ema_decay, ema_update, make_optimizer, train_ste
 
 DEFAULTS = {
     "net": NetConfig().to_dict(),
-    "selfplay": {"games": 256, "full_visits": 200, "fast_visits": 40, "turn_cap": 300},
+    "selfplay": {
+        "games": 256, "full_visits": 200, "fast_visits": 40, "turn_cap": 300,
+        # A side whose turn-start root value gives it under a 5% win chance
+        # for two of its turns in a row resigns; 10% of games are played
+        # out instead, to count resignations that would have been wrong.
+        # From 1.5e16 to 1e17 FLOPs at b6c64 this gave 6.7% more games per
+        # FLOP (rising to ~9% by 1e17) at no measurable cost in strength
+        # (-5 [-33, +23] Elo over six matched nets), and 1.0% of the
+        # would-be resignations in played-out games didn't lose (E1).
+        # A run whose config.json predates these keys doesn't resign.
+        "resign_threshold": 0.05, "resign_turns": 2, "resign_check": 0.1,
+    },
     "train": {
         "batch": 256,
         "lr": 0.01,
