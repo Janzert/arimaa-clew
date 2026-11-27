@@ -105,6 +105,12 @@ impl Engine {
         self.player.setup_temp = temp;
     }
 
+    /// Sample each step of a move from the search's visits at this
+    /// temperature (0, the default, plays the most visited).
+    fn set_move_temp(&mut self, temp: f64) {
+        self.player.move_temp = temp;
+    }
+
     /// Search a move's whole turn from one root (`search_turn`'s `visits`
     /// then counts for the turn; on by default) instead of a decision at
     /// a time.

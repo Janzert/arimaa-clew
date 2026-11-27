@@ -628,6 +628,31 @@ impl Tree {
         e.child != NONE && self.nodes[e.child as usize].terminal.is_some() && self.child_q(e) <= -1.0
     }
 
+    /// Weights for sampling the edge to take at node `id` at temperature
+    /// `temp` (above 0): each edge's visits to the power 1/`temp`, or its
+    /// prior's when no edge has a visit (a search of one playout), and 0
+    /// for an edge proven lost. None where the choice should be
+    /// [`Tree::best_edge`]'s: a proven node, or nothing left to sample.
+    pub fn move_weights(&self, id: u32, temp: f64) -> Option<Vec<f64>> {
+        let node = &self.nodes[id as usize];
+        if temp <= 0.0 || node.terminal.is_some() || node.edges.len() < 2 {
+            return None;
+        }
+        let visited = node.edges.iter().any(|e| e.n > 0);
+        let w: Vec<f64> = node
+            .edges
+            .iter()
+            .map(|e| {
+                if self.edge_lost(e) {
+                    return 0.0;
+                }
+                let base = if visited { e.n as f64 } else { e.prior as f64 };
+                base.powf(1.0 / temp)
+            })
+            .collect();
+        (w.iter().sum::<f64>() > 0.0 && w.iter().all(|x| x.is_finite())).then_some(w)
+    }
+
     /// The edge to take at node `id`: the most visited (the higher prior on
     /// a tie, then the first), or, at a proven loss, the one that holds
     /// out longest.

@@ -56,6 +56,13 @@
       "description": "Sample each placement from the search's visits at this temperature, so games don't all start the same. 0 plays the most visited."
     },
     {
+      "name": "move_temp",
+      "type": "float",
+      "default": 0,
+      "min": 0,
+      "description": "Sample each step of a move from the search's visits at this temperature (from the policy when the search visited nothing), so a fixed search doesn't always play the same move. 0 plays the most visited."
+    },
+    {
       "name": "turns_slope",
       "type": "float",
       "default": 0.01,

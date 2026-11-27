@@ -14,7 +14,9 @@ position's value for each turn sooner the game should end, so a won game is
 finished and not sat on; 0.01 by default, 0 for off), ``setup_temp`` (sample
 each setup decision from the search's visits at this temperature, from a
 random seed, so play tests at fixed visits don't repeat one game; 0.3 by
-default, 0 plays the most visited), ``whole_turn`` (1, the default,
+default, 0 plays the most visited), ``move_temp`` (the same for each step
+of a move, from the priors when the step's search visited nothing; 0, the
+default, plays the most visited), ``whole_turn`` (1, the default,
 searches a move's whole turn from one root and plays the most visited
 path; 0 searches a decision at a time, each with ``visits``),
 ``whole_setup`` (1, the default, does the same for a setup,
@@ -320,6 +322,8 @@ class Aei:
                         self.setup_minimum = float(value)
                     elif name == "setup_temp":
                         self.engine.set_setup_temp(float(value))
+                    elif name == "move_temp":
+                        self.engine.set_move_temp(float(value))
                     elif name == "whole_turn":
                         self.engine.set_whole_turn(value.lower() in ("1", "true", "yes", "on"))
                     elif name == "whole_setup":

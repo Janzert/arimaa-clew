@@ -66,6 +66,11 @@ pub struct Player {
     /// the arena does), to vary otherwise identical games in play tests;
     /// 0 plays the most visited. 0.3 by default.
     pub setup_temp: f64,
+    /// Each step of a move sampled from the search's visits at this
+    /// temperature ([`Tree::move_weights`]: from the priors when a step's
+    /// search visited nothing, never a step proven lost), to vary the
+    /// moves of a fixed search; 0, the default, plays the most visited.
+    pub move_temp: f64,
     /// Play searches a move's whole turn from one root ([`Player::analyse`]'s
     /// search, bounded by the turn's playouts and time) instead of a
     /// decision at a time. On by default.
@@ -103,6 +108,7 @@ impl Player {
             cfg: SearchConfig { turns_slope: TURNS_SLOPE, ..SearchConfig::default() },
             rng: Rng::new(seed),
             setup_temp: 0.3,
+            move_temp: 0.0,
             whole_turn: true,
             whole_setup: true,
             early_stop: 0.0,
@@ -322,13 +328,14 @@ impl Player {
                     root.edges.iter().map(|e| (e.n as f64).powf(1.0 / self.setup_temp)).collect();
                 self.rng.weighted(&w)
             } else {
-                // The most visited, the higher prior on a tie (with a few
-                // playouts a decision most edges tie, at 0 or 1; the edges'
-                // order is the legal actions', not the policy's), or at a
-                // proven loss the one that holds out longest.
-                self.tree.best_edge(self.tree.root).unwrap()
+                // Sampled at move_temp; else the most visited, the higher
+                // prior on a tie (with a few playouts a decision most edges
+                // tie, at 0 or 1; the edges' order is the legal actions',
+                // not the policy's), or at a proven loss the one that holds
+                // out longest.
+                self.move_edge(!state.is_setup())
             };
-            let action = root.edges[best].action;
+            let action = self.tree.root_node().edges[best].action;
             state = state.play(action, &reps).ok_or("search chose an illegal action")?;
             actions.push(action);
         }
@@ -545,7 +552,7 @@ impl Player {
                     root.edges.iter().map(|e| (e.n as f64).powf(1.0 / self.setup_temp)).collect();
                 self.rng.weighted(&w)
             } else {
-                self.tree.best_edge(self.tree.root).ok_or("no legal action")?
+                self.move_edge(!state.is_setup())
             };
             let action = self.tree.root_node().edges[best].action;
             state = state.play(action, &reps).ok_or("search chose an illegal action")?;
@@ -560,6 +567,19 @@ impl Player {
         }
         report(&a);
         Ok(TurnResult { notation, value: a.value, playouts: total, evals, reused })
+    }
+
+    /// The root edge a decision takes: for a move (`sample`), sampled at
+    /// [`Player::move_temp`] when that's above 0; else (a setup's
+    /// placement, which only `setup_temp` samples, and at a proven root)
+    /// [`Tree::best_edge`].
+    fn move_edge(&mut self, sample: bool) -> usize {
+        let root = self.tree.root;
+        let temp = if sample { self.move_temp } else { 0.0 };
+        match self.tree.move_weights(root, temp) {
+            Some(w) => self.rng.weighted(&w),
+            None => self.tree.best_edge(root).expect("a legal action"),
+        }
     }
 
     /// Whether the turn the search would play now stays the same through
@@ -899,6 +919,57 @@ mod tests {
         let want = move_notation(&start, &[top]);
         let r = p.search_turn(&mut Reversed, 1, 0.0, 64, 8).unwrap();
         assert_eq!(r.notation.split(' ').next(), want.split(' ').next(), "{}", r.notation);
+    }
+
+    /// The moves `n` players (seeds 0..n) play from the opening, each
+    /// set up by `f`.
+    fn opening_moves(n: u64, visits: u32, f: impl Fn(&mut Player)) -> std::collections::HashSet<String> {
+        (0..n)
+            .map(|seed| {
+                let mut p = Player::new(seed);
+                p.make_move("Ra1 Rb1 Rc1 Rd1 Re1 Rf1 Rg1 Rh1 Ha2 Db2 Cc2 Md2 Ee2 Cf2 Dg2 Hh2").unwrap();
+                p.make_move("ra8 rb8 rc8 rd8 re8 rf8 rg8 rh8 ha7 db7 cc7 ed7 me7 cf7 dg7 hh7").unwrap();
+                f(&mut p);
+                let r = p.search_turn(&mut Peaked, visits, 0.0, 64, 8).unwrap();
+                p.make_move(&r.notation).unwrap();
+                r.notation
+            })
+            .collect()
+    }
+
+    #[test]
+    fn move_temp_off_plays_the_same_move() {
+        let one = opening_moves(20, 1, |p| p.whole_turn = false);
+        assert_eq!(one.len(), 1, "{one:?}");
+        let turn = opening_moves(10, 64, |_| ());
+        assert_eq!(turn.len(), 1, "{turn:?}");
+    }
+
+    #[test]
+    fn move_temp_varies_the_moves() {
+        // One playout a step: sampled from the priors.
+        let one = opening_moves(40, 1, |p| {
+            p.whole_turn = false;
+            p.move_temp = 1.0;
+        });
+        assert!(one.len() > 1, "{one:?}");
+        // A whole-turn search: each step of the turn from its visits.
+        let turn = opening_moves(40, 64, |p| p.move_temp = 1.0);
+        assert!(turn.len() > 1, "{turn:?}");
+    }
+
+    #[test]
+    fn move_temp_leaves_setups_alone() {
+        let setups: std::collections::HashSet<String> = (0..10)
+            .map(|seed| {
+                let mut p = Player::new(seed);
+                p.whole_setup = false;
+                p.setup_temp = 0.0;
+                p.move_temp = 1.0;
+                p.search_turn(&mut Peaked, 4, 0.0, 4, 8).unwrap().notation
+            })
+            .collect();
+        assert_eq!(setups.len(), 1, "{setups:?}");
     }
 
     #[test]

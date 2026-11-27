@@ -13,7 +13,10 @@
 //! alone), `max_visits`, `setup_visits`, `batch`, `turns_slope` (the turns-left utility's size,
 //! 0 for off), `setup_temp` (sample setups from the search's visits at
 //! this temperature, from a seed that differs each run; 0.3 by default, 0
-//! plays the most visited), `whole_turn` (1, the default, searches a
+//! plays the most visited), `move_temp` (sample each step of a move
+//! from the search's visits at this temperature, or from the priors when
+//! a step's search visited nothing, never a step proven lost; 0, the
+//! default, plays the most visited), `whole_turn` (1, the default, searches a
 //! move's whole turn from one root and plays the most visited path; 0 a
 //! decision at a time), `whole_setup` (1, the default, the same for a
 //! setup, with `setup_visits` in all, 16384 by default here; 0 that many a
@@ -443,6 +446,10 @@ impl Aei {
                         self.player.setup_temp =
                             value.parse().map_err(|_| format!("{name}: not a number: {value}"))?;
                     }
+                    "move_temp" => {
+                        self.player.move_temp =
+                            value.parse().map_err(|_| format!("{name}: not a number: {value}"))?;
+                    }
                     "whole_turn" => self.player.whole_turn = boolean(name, value)?,
                     "early_stop" => {
                         self.player.early_stop =
@@ -647,7 +654,8 @@ fn say_value(value: f32) {
 fn run_aei(a: &Args) -> Result<(), String> {
     let (net, path) = load(a)?;
     let (single, features) = net::input_mode(net.in_planes())?;
-    // The seed only matters to sampled setups (`setup_temp`).
+    // The seed only matters to sampled setups and moves (`setup_temp`,
+    // `move_temp`).
     let seed =
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
             ^ ((std::process::id() as u64) << 32);
