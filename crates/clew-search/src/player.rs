@@ -317,15 +317,16 @@ impl Player {
             if first_q.is_none() {
                 first_q = Some(root.q);
             }
-            let best = if root.terminal == Some(-1.0) {
-                // A proven loss: hold out longest.
-                self.tree.best_edge(self.tree.root).unwrap()
-            } else if state.is_setup() && self.setup_temp > 0.0 {
+            let best = if state.is_setup() && self.setup_temp > 0.0 && root.terminal != Some(-1.0) {
                 let w: Vec<f64> =
                     root.edges.iter().map(|e| (e.n as f64).powf(1.0 / self.setup_temp)).collect();
                 self.rng.weighted(&w)
             } else {
-                (0..root.edges.len()).max_by_key(|&j| (root.edges[j].n, -(j as i64))).unwrap()
+                // The most visited, the higher prior on a tie (with a few
+                // playouts a decision most edges tie, at 0 or 1; the edges'
+                // order is the legal actions', not the policy's), or at a
+                // proven loss the one that holds out longest.
+                self.tree.best_edge(self.tree.root).unwrap()
             };
             let action = root.edges[best].action;
             state = state.play(action, &reps).ok_or("search chose an illegal action")?;
@@ -760,6 +761,30 @@ mod tests {
         }
     }
 
+    /// A net whose policy prefers higher action indices: the opposite of
+    /// the legal actions' order.
+    struct Reversed;
+
+    impl Evaluator for Reversed {
+        fn evaluate(
+            &mut self,
+            _input: &[f32],
+            n: usize,
+            _planes: usize,
+            logits: &mut Vec<f32>,
+            values: &mut Vec<f32>,
+            _turns: &mut Vec<f32>,
+        ) -> Result<(), String> {
+            logits.clear();
+            for _ in 0..n {
+                logits.extend((0..NUM_ACTIONS).map(|k| 0.01 * k as f32));
+            }
+            values.clear();
+            values.resize(n, 0.0);
+            Ok(())
+        }
+    }
+
     /// A net sure of its move, a millisecond a call.
     struct SlowSure;
 
@@ -858,6 +883,22 @@ mod tests {
         // At most a batch past FINISH_VISITS a decision, four decisions.
         assert!(r.playouts <= 4 * (FINISH_VISITS as u64 + 8), "{}", r.playouts);
         p.make_move(&r.notation).unwrap();
+    }
+
+    #[test]
+    fn a_decision_with_one_playout_takes_the_policys_choice() {
+        // One playout evaluates only the root, so every edge has 0 visits:
+        // the pick is the highest prior, not the first legal action.
+        let mut p = opened();
+        p.whole_turn = false;
+        let (start, reps) = p.clew_state();
+        let legal = start.legal_actions(&reps);
+        let first = legal.iter().map(|(a, _)| *a).min_by_key(|a| a.index()).unwrap();
+        let top = legal.iter().map(|(a, _)| *a).max_by_key(|a| a.index()).unwrap();
+        assert_ne!(first.index(), top.index());
+        let want = move_notation(&start, &[top]);
+        let r = p.search_turn(&mut Reversed, 1, 0.0, 64, 8).unwrap();
+        assert_eq!(r.notation.split(' ').next(), want.split(' ').next(), "{}", r.notation);
     }
 
     #[test]
