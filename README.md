@@ -99,7 +99,8 @@ one), and howdah-tourney does for an engine with `ponder = true`.
 ## Releases
 
 Pushing a tag like `v2026.11.20` runs `.github/workflows/release.yml`:
-it builds the engine for Linux x86_64, Windows x86_64 and macOS aarch64,
+it builds the engine for Linux x86_64 (glibc 2.38 or later: Ubuntu 24.04,
+Debian 13, Fedora 39), Windows x86_64 and macOS aarch64,
 packages each with the nets `release/nets.json` lists, smoke tests every
 archive as a controller would start it, and publishes the archives with
 an engine manifest a net (`clew-r009-3e17.json` and so on; AEI's

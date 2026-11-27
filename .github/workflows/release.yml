@@ -62,8 +62,10 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          # The oldest supported Ubuntu, so the binary runs on older glibc.
-          - { os: ubuntu-22.04, platform: linux-x86_64 }
+          # ort's prebuilt ONNX Runtime needs glibc 2.38 and GCC 13's
+          # libstdc++, so the oldest Ubuntu that links it: the binary runs
+          # on Ubuntu 24.04, Debian 13, Fedora 39 and later.
+          - { os: ubuntu-24.04, platform: linux-x86_64 }
           - { os: windows-latest, platform: windows-x86_64 }
           - { os: macos-latest, platform: macos-aarch64 }
     runs-on: ${{ matrix.os }}
@@ -132,7 +134,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-latest, macos-latest]
+        os: [ubuntu-24.04, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
