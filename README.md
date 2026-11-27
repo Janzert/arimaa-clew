@@ -14,13 +14,42 @@ his way back out of the labyrinth.
 
 ## Status
 
-Early: the pieces of the training loop work end to end, and the first
-runs are under way. Nothing is tuned yet.
+The training loop, the search and a standalone engine all work, and two
+nets are public ([docs/NETS.md](docs/NETS.md)). The stronger, run r009's
+net at 3e17 training FLOPs, beat full bot_Sharp 99–1 at 2 s a move with
+Clew on one CPU thread; r001's at 1e17 was about even with it at 2 s a
+move with Clew on a GPU. Runs and
+experiments toward stronger nets for less compute go on.
 
-See [docs/DESIGN.md](docs/DESIGN.md) for the design, the compute accounting
-and the experiments, and [docs/EVALUATION.md](docs/EVALUATION.md) for how
-nets are tested and a run's final net is chosen. [docs/transcripts/](docs/transcripts/) has the
-transcript of the Claude Code session that planned Clew and started it.
+- [docs/DESIGN.md](docs/DESIGN.md): the design, the compute accounting
+  and the experiments.
+- [docs/EVALUATION.md](docs/EVALUATION.md): how nets are tested and a
+  run's final net is chosen.
+- [docs/NETS.md](docs/NETS.md): the public nets, their runs and results.
+- [docs/INTERPRETABILITY.md](docs/INTERPRETABILITY.md): which rules
+  concepts the nets found on their own, and where in the trunk.
+- [docs/transcripts/](docs/transcripts/): the Claude Code session that
+  planned Clew and started it.
+
+## Using Clew
+
+Clew is an [AEI](https://github.com/Janzert/AEI) engine, so it plays in
+any controller that speaks AEI. Each release has an archive for Linux
+x86_64, Windows x86_64 and macOS aarch64, and an engine manifest for
+each public net. To add a net to [Howdah](https://github.com/Janzert/howdah),
+give its Engines dialog the manifest's URL, such as
+
+    https://github.com/Janzert/arimaa-clew/releases/latest/download/clew-r009-3e17.json
+
+and Howdah downloads the archive for your platform, checks its digest
+and installs it. Elsewhere, unpack the archive and run
+
+    clew/clew --net clew/nets/net-000894-3.001e+17.onnx
+
+It runs on the CPU (ONNX Runtime) and needs no GPU or Python. The Linux
+build needs glibc 2.38 or later (Ubuntu 24.04, Debian 13, Fedora 39).
+
+## Layout
 
 - **`crates/clew-core`**: the rules, over a bitboard seen from the side
   to move. A turn is a sequence of *atomic actions* (a step, a whole
@@ -43,12 +72,13 @@ transcript of the Claude Code session that planned Clew and started it.
   PyTorch side: the network (a ResNet with global pooling and a head per
   target), training with a growing replay window, the run loop that
   alternates self-play and training and logs nominal network FLOPs,
-  matches between nets, and an [AEI](https://github.com/Janzert/AEI)
-  engine.
+  matches between nets, an [AEI](https://github.com/Janzert/AEI)
+  engine, and the tools for testing nets and reading what they learned.
 - **`crates/clew-engine`**: Clew as a standalone AEI engine, `clew`, with
   no Python: the same search, with the net exported to ONNX and run by
   ONNX Runtime (or, built with `--features tract`, by tract, in pure
-  Rust). Without `--net` it loads `clew.onnx` next to the executable.
+  Rust; `--backend` picks one when a build has both). Without `--net` it
+  loads `clew.onnx` next to the executable.
 
 ## Network input (strict zero)
 
@@ -69,6 +99,11 @@ Then:
     python -m clew.run RUN_DIR --config CONFIG.json     # self-play and training
     python -m clew.match NET_A NET_B --games 200        # nets against each other
     python -m clew.ladder RUN_DIR                       # a run's Elo against compute
+    python -m clew.compare RUN_A RUN_B                  # two runs at equal compute
+    python -m clew.report RUN_DIR                       # a run's ledger in brief
+    python -m clew.tourney_spec NET.pt --launcher PATH --opponent PROGRAM
+                                                        # a howdah-tourney test spec
+    python -m clew.probe NET.pt --shards DIR            # linear probes of the trunk
     python -m clew.aei --net NET.pt                     # an AEI engine
 
 The standalone engine:
@@ -77,6 +112,7 @@ The standalone engine:
     cargo build --release -p clew-engine
     target/release/clew --net NET.onnx [--threads N]    # an AEI engine
     target/release/clew bench --net NET.onnx            # the net's speed alone
+    target/release/clew eval --net NET.onnx N           # raw outputs, for check_engine
     python -m clew.check_engine NET.pt NET.onnx         # the same as Python's?
 
 Its `visits` option is 0 by default: with a time control it searches by
@@ -86,8 +122,10 @@ nonzero `visits` caps a turn's playouts; the time control can still stop
 it sooner. Setups search `setup_visits` (16,384) at most, also stopping
 at the move's time, which is at least AEI's `tcsetup` (arimaa.com's
 minute; controllers send it) or the `setup_minimum` option, if that's
-more, for controllers that don't. `engine.json` lists the options with
-descriptions.
+more, for controllers that don't. Time management has a few more
+options (`reserve_share`, `reserve_floor`, `early_stop`, `time_factor`,
+`decided_share`); `engine.json` lists every option with a description,
+and the release manifests carry them.
 
 `go ponder` searches through the opponent's turn until its `makemove`
 (or any other command), so the next turn's search starts with what it
@@ -103,7 +141,7 @@ it builds the engine for Linux x86_64 (glibc 2.38 or later: Ubuntu 24.04,
 Debian 13, Fedora 39), Windows x86_64 and macOS aarch64,
 packages each with the nets `release/nets.json` lists, smoke tests every
 archive as a controller would start it, and publishes the archives with
-an engine manifest a net (`clew-r009-3e17.json` and so on; AEI's
+one engine manifest per net (`clew-r009-3e17.json` and so on; AEI's
 `ENGINE_MANIFEST.md`), so each net is its own engine in a controller
 such as Howdah. The nets come from the `nets-v1` release, and only those
 in [docs/NETS.md](docs/NETS.md) are accepted. `release/release.py` does

@@ -63,6 +63,52 @@
       "description": "How much the search prefers ending a won game sooner (and putting off a lost one), per turn. 0 for off."
     },
     {
+      "name": "early_stop",
+      "type": "float",
+      "default": 0,
+      "min": 0,
+      "max": 1,
+      "description": "Stop a timed move's search once its turn couldn't change in this share of the playouts left in its time (1 only when it can't change at all). 0 for off."
+    },
+    {
+      "name": "time_factor",
+      "type": "float",
+      "default": 1,
+      "min": 0,
+      "description": "Multiplies a move's planned time, to spend what early_stop saves. The turn's time limits still hold."
+    },
+    {
+      "name": "reserve_share",
+      "type": "float",
+      "default": 0.05,
+      "min": 0,
+      "max": 1,
+      "description": "The share of the reserve a move plans to spend, before time_factor."
+    },
+    {
+      "name": "reserve_floor",
+      "type": "float",
+      "default": 0,
+      "min": 0,
+      "description": "Seconds of reserve a move plans to keep, for lag the engine can't see, such as a server's slow sends. Does nothing without a move time."
+    },
+    {
+      "name": "decided_share",
+      "type": "float",
+      "default": -1,
+      "min": -1,
+      "max": 1,
+      "description": "The share of the reserve a move plans instead of reserve_share once the game looks decided (see decided_value). Below 0 for off."
+    },
+    {
+      "name": "decided_value",
+      "type": "float",
+      "default": 0.9,
+      "min": 0,
+      "max": 1,
+      "description": "How decided the game must look for decided_share: the engine's search on its previous turn ended at a value at least this far either way."
+    },
+    {
       "name": "batch",
       "type": "spin",
       "default": 32,
