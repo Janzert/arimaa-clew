@@ -255,7 +255,7 @@ impl Player {
                 }
             };
             let early = (!setup && seconds > 0.0 && self.early_stop > 0.0).then_some(seconds);
-            return self.analyse_by(net, budget, setup_visits, batch, early, &mut control, &mut |_| {});
+            return self.analyse_by(net, budget, setup_visits, batch, early, true, &mut control, &mut |_| {});
         }
         let (start, reps) = self.clew_state();
         let start = start.with_single(self.single);
@@ -444,11 +444,15 @@ impl Player {
         control: &mut dyn FnMut() -> Control,
         report: &mut dyn FnMut(&Analysis),
     ) -> Result<TurnResult, String> {
-        self.analyse_by(net, max_visits, setup_visits, batch, None, control, report)
+        self.analyse_by(net, max_visits, setup_visits, batch, None, false, control, report)
     }
 
     /// [`Player::analyse`], also stopping early ([`Player::early_stop`])
-    /// when `early` gives the search's time in seconds.
+    /// when `early` gives the search's time in seconds. `prune`: the
+    /// turn's finish prunes the tree past `max_nodes` at each decision, as
+    /// play always has. Analysis doesn't: after minutes of search that
+    /// rebuilt millions of nodes once a decision and kept the `bestmove`
+    /// seconds behind `stop`. The next search's root prunes it instead.
     #[allow(clippy::too_many_arguments)]
     fn analyse_by(
         &mut self,
@@ -457,6 +461,7 @@ impl Player {
         setup_visits: u32,
         batch: u32,
         early: Option<f64>,
+        prune: bool,
         control: &mut dyn FnMut() -> Control,
         report: &mut dyn FnMut(&Analysis),
     ) -> Result<TurnResult, String> {
@@ -531,7 +536,7 @@ impl Player {
                 state = legal[0].1;
                 continue;
             }
-            self.tree.set_root(state, &reps, self.cfg.max_nodes);
+            self.tree.set_root(state, &reps, if prune { self.cfg.max_nodes } else { usize::MAX });
             let mut done = 0;
             loop {
                 let root = self.tree.root_node();
