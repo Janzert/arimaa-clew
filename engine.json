@@ -122,6 +122,12 @@
       "description": "In analysis, also report the turn closest to replacing the best one: info runnerup, runnerup_lead (root playouts the best turn leads it by), runnerup_visits and runnerup_winrate."
     },
     {
+      "name": "keep_tree",
+      "type": "check",
+      "default": false,
+      "description": "In analysis, keep each position's search tree, so analysing the same position (with the same game before it) again continues the search; max_visits then counts the playouts it already had. Memory only grows, so it's for analysing one game, not for play."
+    },
+    {
       "name": "batch",
       "type": "spin",
       "default": 32,

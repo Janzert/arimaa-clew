@@ -55,7 +55,13 @@
 //! itself when they part at the first step), `info runnerup_visits` (its
 //! visits and the best turn's at that step) and `info runnerup_winrate`
 //! (the mover's chance through it, once searched). Of the turn's steps,
-//! the one with the smallest lead gives the runner-up.
+//! the one with the smallest lead gives the runner-up. With `keep_tree`
+//! on (off by default) each analysis's tree is kept, unpruned, across
+//! `newgame` and `setposition`, and analysing the same position with the
+//! same history again continues it: `max_visits` then counts the root's
+//! playouts, old and new, and `info nodes` only the new ones. For
+//! analysing a game position by position; memory only grows (about
+//! 120 bytes a playout).
 //!
 //! `go ponder` searches the opponent's turn until the next command (its
 //! `makemove`, a `stop`, anything but `isready`), with no `bestmove`, so
@@ -486,6 +492,7 @@ impl Aei {
                     }
                     "whole_setup" => self.player.whole_setup = boolean(name, value)?,
                     "runner_up" => self.player.runner_up = boolean(name, value)?,
+                    "keep_tree" => self.player.keep_tree = boolean(name, value)?,
                     "turns_slope" => {
                         self.player.cfg.turns_slope =
                             value.parse().map_err(|_| format!("{name}: not a number: {value}"))?;

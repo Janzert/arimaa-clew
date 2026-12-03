@@ -119,7 +119,8 @@ Its `visits` option is 0 by default: with a time control it searches by
 time, and with none (analysis in a GUI) `go` searches until `stop`,
 reporting the score, playouts and principal variation as it goes (and,
 with the `runner_up` option on, the turn closest to replacing the best
-one and how many playouts the best leads it by). A
+one and how many playouts the best leads it by; with `keep_tree` on,
+analysing a position again continues its last search). A
 nonzero `visits` caps a turn's playouts; the time control can still stop
 it sooner. Setups search `setup_visits` (16,384) at most, also stopping
 at the move's time, which is at least AEI's `tcsetup` (arimaa.com's

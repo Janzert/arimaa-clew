@@ -89,6 +89,18 @@ pub struct Player {
     /// Analyses also report the runner-up turn ([`Analysis::runner_up`]).
     /// Off by default: it costs a walk of the turn at each report.
     pub runner_up: bool,
+    /// Keep each analysis's tree, unpruned, for the next analysis of the
+    /// same position with the same history (the same game up to it), so
+    /// searching it again continues the search; `max_visits` then counts
+    /// the root's playouts, old and new. For analysing a game position by
+    /// position, deepening some. Trees aren't shared between histories:
+    /// the repetition rule and the net's input depend on the history. Off
+    /// by default: the trees are only ever added to.
+    pub keep_tree: bool,
+    /// The kept trees by history ([`history_key`]), and the current
+    /// tree's history once an analysis kept it.
+    kept: HashMap<u64, Tree>,
+    tree_history: Option<u64>,
     /// Search single steps (for nets trained that way, experiment E3).
     single: bool,
     /// Give the net the rules-derived features (experiment E10).
@@ -97,6 +109,18 @@ pub struct Player {
     logits: Vec<f32>,
     values: Vec<f32>,
     turns: Vec<f32>,
+}
+
+/// A position's history as [`Player::keep_tree`] keys it: the position
+/// and every earlier one's repetition count.
+fn history_key(start: &State, reps: &HashMap<u64, u32>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut counts: Vec<(u64, u32)> = reps.iter().map(|(&k, &n)| (k, n)).collect();
+    counts.sort_unstable();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    start.key().hash(&mut h);
+    counts.hash(&mut h);
+    h.finish()
 }
 
 /// The turns-left utility's size for play: PUCT adds this much a turn
@@ -116,6 +140,9 @@ impl Player {
             whole_setup: true,
             early_stop: 0.0,
             runner_up: false,
+            keep_tree: false,
+            kept: HashMap::new(),
+            tree_history: None,
             single: false,
             features: false,
             input: Vec::new(),
@@ -146,7 +173,16 @@ impl Player {
 
     pub fn new_game(&mut self) {
         self.game = howdah_arimaa::Game::new();
-        self.tree = Tree::new();
+        self.stash_tree();
+    }
+
+    /// Puts a kept analysis tree away (in [`Player::kept`]) and starts a
+    /// new one.
+    fn stash_tree(&mut self) {
+        let tree = std::mem::replace(&mut self.tree, Tree::new());
+        if let Some(h) = self.tree_history.take() {
+            self.kept.insert(h, tree);
+        }
     }
 
     /// AEI's `setposition`: side `g` or `s` and a short board (`[...]`).
@@ -158,7 +194,7 @@ impl Player {
         };
         let pos = Position::from_short_string(color, board).map_err(|e| e.to_string())?;
         self.game = howdah_arimaa::Game::from_position(pos, 2).map_err(|e| e.to_string())?;
-        self.tree = Tree::new();
+        self.stash_tree();
         Ok(())
     }
 
@@ -483,6 +519,7 @@ impl Player {
                 depth: 0,
                 seldepth: 0,
                 runner_up: None,
+                root_visits: 0,
             });
             return Ok(r);
         }
@@ -491,8 +528,18 @@ impl Player {
         if start.is_terminal() {
             return Err("the game is over".into());
         }
-        self.tree.set_root(start, &reps, self.cfg.max_nodes);
+        if self.keep_tree {
+            let h = history_key(&start, &reps);
+            if self.tree_history != Some(h) {
+                self.stash_tree();
+                self.tree = self.kept.remove(&h).unwrap_or_default();
+                self.tree_history = Some(h);
+            }
+        }
+        self.tree.set_root(start, &reps, if self.keep_tree { usize::MAX } else { self.cfg.max_nodes });
         let reused = self.tree.root_node().n;
+        // A kept tree's root counts toward the cap.
+        let max_visits = if self.keep_tree { max_visits.saturating_sub(reused) } else { max_visits };
         let mut total = 0u64;
         let mut evals = 0u64;
         let mut prepared = false;
@@ -679,6 +726,7 @@ impl Player {
             depth: (self.tree.depth_sum / self.tree.depth_playouts.max(1)) as usize,
             seldepth: self.tree.depth_max,
             runner_up: if self.runner_up { self.runner_up_turn(start, reps) } else { None },
+            root_visits: root.n,
         }
     }
 
@@ -800,6 +848,9 @@ pub struct Analysis {
     /// The turn closest to replacing the best one, when
     /// [`Player::runner_up`] is on.
     pub runner_up: Option<RunnerUp>,
+    /// The root's visits: `playouts` and what it had before the search
+    /// (from a kept tree, or the previous turn's search in play).
+    pub root_visits: u32,
 }
 
 /// The runner-up turn of an analysis ([`Player::runner_up`]).
@@ -1001,6 +1052,46 @@ mod tests {
         assert!(r.value.is_none_or(|v| (-1.0..=1.0).contains(&v)));
         // Two thousand playouts take it to the end of the turn: a legal one.
         opened().make_move(&r.turn).unwrap();
+    }
+
+    #[test]
+    fn a_kept_tree_carries_over_to_the_next_search() {
+        let search = |p: &mut Player, visits: u32| {
+            p.new_game();
+            p.make_move("Ra1 Rb1 Rc1 Rd1 Re1 Rf1 Rg1 Rh1 Ha2 Db2 Cc2 Md2 Ee2 Cf2 Dg2 Hh2").unwrap();
+            p.make_move("ra8 rb8 rc8 rd8 re8 rf8 rg8 rh8 ha7 db7 cc7 ed7 me7 cf7 dg7 hh7").unwrap();
+            let mut last = None;
+            let r = p
+                .analyse(&mut Flat, visits, 64, 8, &mut || Control::Continue, &mut |a| last = Some(a.clone()))
+                .unwrap();
+            (r.playouts, last.unwrap().root_visits)
+        };
+        let mut p = Player::new(1);
+        p.keep_tree = true;
+        let (first, root) = search(&mut p, 1000);
+        assert!(first >= 1000 && root >= 1000);
+        // Searched to 2000 again: only what the root lacked is new.
+        let (second, root2) = search(&mut p, 2000);
+        assert!(second < 1500, "{second} new playouts");
+        assert!(root2 >= 2000);
+        // The same position after other moves (gold's elephant out and
+        // back, silver's too) has another history: its own tree.
+        p.new_game();
+        p.make_move("Ra1 Rb1 Rc1 Rd1 Re1 Rf1 Rg1 Rh1 Ha2 Db2 Cc2 Md2 Ee2 Cf2 Dg2 Hh2").unwrap();
+        p.make_move("ra8 rb8 rc8 rd8 re8 rf8 rg8 rh8 ha7 db7 cc7 ed7 me7 cf7 dg7 hh7").unwrap();
+        for mv in ["Ee2n Ee3n", "ed7s ed6s", "Ee4s Ee3s", "ed5n ed6n"] {
+            p.make_move(mv).unwrap();
+        }
+        let r = p.analyse(&mut Flat, 1000, 64, 8, &mut || Control::Continue, &mut |_| {}).unwrap();
+        assert!(r.playouts >= 1000);
+        // And the first is still kept.
+        let (third, _) = search(&mut p, 2000);
+        assert!(third < 500, "{third} new playouts");
+        // Without it each search starts over.
+        let mut q = Player::new(1);
+        search(&mut q, 1000);
+        let (again, _) = search(&mut q, 2000);
+        assert!(again >= 2000);
     }
 
     #[test]
