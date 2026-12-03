@@ -21,5 +21,6 @@ ort = ["dep:ort"]
 [dependencies]
 clew-core.workspace = true
 clew-search.workspace = true
+hmac-sha256 = "1.1.15"
 tract-onnx = { version = "0.23.10", optional = true }
 ort = { version = "2.0.0-rc.15", optional = true, default-features = false, features = ["std", "download-binaries", "tls-rustls", "copy-dylibs", "api-31"] }

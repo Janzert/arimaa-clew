@@ -61,6 +61,7 @@ controllers allow only a few seconds for ``aeiok`` but more for ``readyok``.
 
 import argparse
 import collections
+import hashlib
 import math
 import os
 import sys
@@ -75,6 +76,8 @@ TIME_OPTIONS = {
 }
 
 
+# Clew's version, the start of ``id version``.
+VERSION = "0.1.0"
 # A decision's playouts when searching by time, at most (memory, not time).
 MAX_VISITS = 8_000_000
 FALLBACK_VISITS = 3200
@@ -94,6 +97,22 @@ def planned_share(share, decided, threshold, value):
     if value is not None and decided >= 0 and abs(value) >= threshold:
         return decided
     return share
+
+
+def engine_version(net_path):
+    """``id version``: Clew's version, the net file's stem and the first 8
+    hex digits of its sha256 (as in docs/NETS.md's Files table), so
+    results from different nets are told apart, even nets whose files
+    share a name: ``0.1.0 net-000894-3.001e+17 8026739b``. A net that
+    isn't a file (``uniform``) gives its name alone."""
+    stem = "_".join(os.path.splitext(os.path.basename(net_path))[0].split())
+    if not os.path.isfile(net_path):
+        return f"{VERSION} {stem}"
+    h = hashlib.sha256()
+    with open(net_path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return f"{VERSION} {stem} {h.hexdigest()[:8]}"
 
 
 def say(line):
@@ -295,7 +314,7 @@ class Aei:
                     say("protocol-version 1")
                     say("id name Clew")
                     say("id author Brian Haskin Jr.")
-                    say("id version 0.1.0")
+                    say(f"id version {engine_version(self.net_path)}")
                     say("aeiok")
                 elif cmd == "isready":
                     say("readyok")

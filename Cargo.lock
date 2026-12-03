@@ -133,6 +133,7 @@ version = "0.1.0"
 dependencies = [
  "clew-core",
  "clew-search",
+ "hmac-sha256",
  "ort",
  "tract-onnx",
 ]

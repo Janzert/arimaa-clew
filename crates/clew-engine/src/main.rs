@@ -6,7 +6,10 @@
 //!     clew bench [--net NET.onnx] [--backend NAME] [--threads N] [--batches 1,8,32]
 //!     clew eval [--net NET.onnx] [--backend NAME] N
 //!
-//! Without `--net` it loads `clew.onnx` next to the executable. The AEI
+//! Without `--net` it loads `clew.onnx` next to the executable, and
+//! `id version` names the net: Clew's version, the file's stem and the
+//! first 8 hex digits of its sha256 (`0.1.0 net-000894-3.001e+17
+//! 43b6159c`). The AEI
 //! options and time handling are those of Python's `clew.aei`: `visits`
 //! (playouts a turn, or a decision with `whole_turn` 0, at most: the time
 //! control still stops it sooner; 0, the default here, searches by time
@@ -201,6 +204,18 @@ fn load(a: &Args) -> Result<(Box<dyn Net>, PathBuf), String> {
     Ok((net, path))
 }
 
+/// `id version`: Clew's version, the net file's stem and the first 8 hex
+/// digits of its sha256 (as in docs/NETS.md's Files table), so analyses
+/// and results from different nets are told apart, even nets whose files
+/// share a name: `0.1.0 net-000894-3.001e+17 43b6159c`.
+fn engine_version(path: &std::path::Path, bytes: &[u8]) -> String {
+    let stem =
+        path.file_stem().map(|s| s.to_string_lossy().replace(char::is_whitespace, "_")).unwrap_or_default();
+    let digest = hmac_sha256::Hash::hash(bytes);
+    let short: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{} {stem} {short}", env!("CARGO_PKG_VERSION"))
+}
+
 fn say(line: &str) {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{line}");
@@ -210,6 +225,8 @@ fn say(line: &str) {
 struct Aei {
     net: Box<dyn Net>,
     net_name: String,
+    /// `id version`: Clew's version and the net's (`engine_version`).
+    version: String,
     player: Player,
     visits: u32,
     setup_visits: u32,
@@ -441,7 +458,7 @@ impl Aei {
                 say("protocol-version 1");
                 say("id name Clew");
                 say("id author Brian Haskin Jr.");
-                say(&format!("id version {}", env!("CARGO_PKG_VERSION")));
+                say(&format!("id version {}", self.version));
                 say(&format!("log net {} on {}", self.net_name, self.net.backend()));
                 say("aeiok");
             }
@@ -715,9 +732,12 @@ fn run_aei(a: &Args) -> Result<(), String> {
         }
     });
     let net_name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let version = engine_version(&path, &bytes);
     let mut aei = Aei {
         net,
         net_name,
+        version,
         player,
         visits: a.visits,
         setup_visits: a.setup_visits,
@@ -823,6 +843,15 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_version_names_the_net() {
+        let v = engine_version(std::path::Path::new("nets/net-000894-3.001e+17.onnx"), b"abc");
+        // sha256("abc") starts ba7816bf.
+        assert_eq!(v, format!("{} net-000894-3.001e+17 ba7816bf", env!("CARGO_PKG_VERSION")));
+        let other = engine_version(std::path::Path::new("elsewhere/net-000894-3.001e+17.onnx"), b"abd");
+        assert_ne!(v, other);
+    }
 
     #[test]
     fn scores_follow_the_win_rate() {

@@ -80,6 +80,12 @@ build needs glibc 2.38 or later (Ubuntu 24.04, Debian 13, Fedora 39).
   Rust; `--backend` picks one when a build has both). Without `--net` it
   loads `clew.onnx` next to the executable.
 
+Both AEI engines name their net in `id version`: Clew's version, the
+net file's stem and the first 8 hex digits of its sha256 (as in
+[docs/NETS.md](docs/NETS.md)'s Files table), such as
+`0.1.0 net-000894-3.001e+17 43b6159c`, so a controller that files
+results or analysis by engine name and version keeps each net's apart.
+
 ## Network input (strict zero)
 
 Only the board and what the rules make part of the state: the pieces,
