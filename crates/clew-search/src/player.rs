@@ -203,6 +203,12 @@ impl Player {
         out
     }
 
+    /// The search tree's bytes, its memory prunes so far, and the last
+    /// prune's visit cutoff.
+    pub fn tree_memory(&self) -> (usize, u32, u32) {
+        (self.tree.bytes(), self.tree.shrinks, self.tree.shrink_cutoff)
+    }
+
     /// Forgets the search tree (for testing reuse).
     pub fn clear_tree(&mut self) {
         self.tree = Tree::new();

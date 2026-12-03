@@ -27,6 +27,21 @@ use crate::rng::Rng;
 
 pub const NONE: u32 = u32::MAX;
 
+/// [`Tree::shrink`] prunes to this share of `max_memory`, so that it runs
+/// seldom.
+const SHRINK_TO: f64 = 0.7;
+
+/// What pruning does with a node.
+const DROP: u8 = 0;
+const SHELL: u8 = 1;
+const KEEP: u8 = 2;
+
+/// The bytes of an index of `capacity` entries (a key, an id and a
+/// control byte a bucket, buckets 8/7 of the capacity).
+fn index_bytes(capacity: usize) -> usize {
+    capacity * (std::mem::size_of::<(u64, u32)>() + 1) * 8 / 7
+}
+
 /// The game's repetition counts plus the turn starts along a search path
 /// after the root.
 struct PathReps<'a, R: Repetitions> {
@@ -54,6 +69,9 @@ pub struct SearchConfig {
     pub forced_k: f32,
     /// Nodes kept before the tree is pruned to what the root reaches.
     pub max_nodes: usize,
+    /// Bytes the tree may take (0: no limit). Past it, [`Tree::gather`]
+    /// prunes the least-visited nodes ([`Tree::shrink`]).
+    pub max_memory: usize,
     /// Gumbel search (Danihelka et al. 2022) instead of PUCT: Gumbel-top-m
     /// sampling and sequential halving at the root, the deterministic
     /// completed-Q rule below it, and the completed-Q policy target.
@@ -86,6 +104,7 @@ impl Default for SearchConfig {
             root_policy_temp: 1.1,
             forced_k: 2.0,
             max_nodes: 5_000,
+            max_memory: 0,
             gumbel: false,
             gumbel_m: 16,
             prove_wins: true,
@@ -131,6 +150,15 @@ pub struct Node {
     pub terminal: Option<f32>,
     /// Waiting for an evaluation in a gathered batch.
     pub pending: bool,
+    /// Pruned for memory ([`Tree::shrink`]): its edges are gone and its
+    /// N, Q and turns left stand for what its subtree had found. A
+    /// playout that reaches it has it evaluated again and expanded.
+    pub collapsed: bool,
+    /// What a collapsed node's subtree knew once it's expanded again:
+    /// `ghost_n` visits worth `ghost_q`, which count in its value until
+    /// as many new visits have come through its children.
+    pub ghost_n: u32,
+    pub ghost_q: f32,
 }
 
 impl Node {
@@ -147,6 +175,9 @@ impl Node {
             evaluated: terminal.is_some(),
             terminal,
             pending: false,
+            collapsed: false,
+            ghost_n: 0,
+            ghost_q: 0.0,
         }
     }
 }
@@ -161,9 +192,91 @@ pub enum Playout {
     Done,
 }
 
+/// Nodes in fixed-size chunks: the store grows without copying (a vector
+/// of millions of nodes briefly needs twice its size to grow) and gives
+/// memory back as [`Tree::shrink`] drops chunks.
+#[derive(Clone, Debug, Default)]
+pub struct Nodes {
+    chunks: Vec<Vec<Node>>,
+    len: usize,
+}
+
+// Small in tests, so that a test-sized tree spans many chunks.
+const CHUNK_BITS: u32 = if cfg!(test) { 6 } else { 14 };
+const CHUNK: usize = 1 << CHUNK_BITS;
+
+impl Nodes {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn push(&mut self, node: Node) {
+        if self.len.is_multiple_of(CHUNK) {
+            self.chunks.push(Vec::with_capacity(CHUNK));
+        }
+        self.chunks.last_mut().expect("a chunk").push(node);
+        self.len += 1;
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Node> {
+        self.chunks.iter().flatten()
+    }
+
+    fn swap(&mut self, a: usize, b: usize) {
+        let (ca, cb) = (a >> CHUNK_BITS, b >> CHUNK_BITS);
+        let (ia, ib) = (a & (CHUNK - 1), b & (CHUNK - 1));
+        if ca == cb {
+            self.chunks[ca].swap(ia, ib);
+        } else {
+            let (lo, hi, il, ih) = if ca < cb { (ca, cb, ia, ib) } else { (cb, ca, ib, ia) };
+            let (x, y) = self.chunks.split_at_mut(hi);
+            std::mem::swap(&mut x[lo][il], &mut y[0][ih]);
+        }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        let keep = len.div_ceil(CHUNK);
+        self.chunks.truncate(keep);
+        if let Some(last) = self.chunks.last_mut() {
+            last.truncate(len - (keep - 1) * CHUNK);
+        }
+        self.len = len.min(self.len);
+    }
+
+    /// The bytes the chunks take.
+    fn bytes(&self) -> usize {
+        self.chunks.len() * CHUNK * std::mem::size_of::<Node>()
+    }
+}
+
+impl std::ops::Index<usize> for Nodes {
+    type Output = Node;
+    fn index(&self, i: usize) -> &Node {
+        &self.chunks[i >> CHUNK_BITS][i & (CHUNK - 1)]
+    }
+}
+
+impl std::ops::IndexMut<usize> for Nodes {
+    fn index_mut(&mut self, i: usize) -> &mut Node {
+        &mut self.chunks[i >> CHUNK_BITS][i & (CHUNK - 1)]
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Tree {
-    pub nodes: Vec<Node>,
+    pub nodes: Nodes,
+    /// Edge slots allocated over all nodes (for [`Tree::bytes`]).
+    edge_slots: usize,
+    /// Every root set since the tree was last pruned to one: the
+    /// positions memory pruning keeps whole.
+    roots: Vec<u32>,
+    /// Memory prunes so far and the visit cutoff of the last.
+    pub shrinks: u32,
+    pub shrink_cutoff: u32,
     index: HashMap<u64, u32>,
     pub root: u32,
     path: Vec<(u32, usize)>,
@@ -260,6 +373,16 @@ impl Tree {
         self.depth_sum = 0;
         self.depth_max = 0;
         self.root = self.node_for(state);
+        if !self.roots.contains(&self.root) {
+            self.roots.push(self.root);
+        }
+        let root = &mut self.nodes[self.root as usize];
+        if root.collapsed {
+            // Pruned for memory: evaluated again before the search, its
+            // proof (if any) found again from its children.
+            root.evaluated = false;
+            root.terminal = state.terminal_value();
+        }
         // The node may come from a transposition with a different history,
         // and the game's history has grown since it was expanded: drop
         // edges the repetition rule now forbids. That goes for a proven
@@ -293,33 +416,121 @@ impl Tree {
 
     /// Keeps only the nodes reachable from the root.
     fn prune(&mut self) {
-        let mut remap = vec![NONE; self.nodes.len()];
-        let mut order = vec![self.root];
-        remap[self.root as usize] = 0;
-        let mut i = 0;
-        while i < order.len() {
-            let id = order[i] as usize;
-            i += 1;
-            for e in &self.nodes[id].edges {
-                if e.child != NONE && remap[e.child as usize] == NONE {
-                    remap[e.child as usize] = order.len() as u32;
-                    order.push(e.child);
+        self.roots = vec![self.root];
+        let mut mark = vec![DROP; self.nodes.len()];
+        self.mark_from_roots(0, &mut mark);
+        self.compact(&mark);
+    }
+
+    /// The bytes the tree takes: its nodes, their edges and the index.
+    pub fn bytes(&self) -> usize {
+        self.nodes.bytes()
+            + self.edge_slots * std::mem::size_of::<Edge>()
+            + index_bytes(self.index.capacity())
+    }
+
+    /// Marks what pruning at visit cutoff `cutoff` keeps: from the roots,
+    /// nodes with at least `cutoff` visits whole ([`KEEP`]), and the
+    /// children they lead to with fewer as collapsed shells ([`SHELL`]).
+    /// The roots are kept whole whatever their visits. Returns the bytes
+    /// of the nodes and edges kept.
+    fn mark_from_roots(&self, cutoff: u32, mark: &mut [u8]) -> usize {
+        mark.fill(DROP);
+        let mut stack = Vec::new();
+        for &r in &self.roots {
+            if mark[r as usize] != KEEP {
+                mark[r as usize] = KEEP;
+                stack.push(r);
+            }
+        }
+        let (mut nodes, mut slots) = (0usize, 0usize);
+        while let Some(id) = stack.pop() {
+            let node = &self.nodes[id as usize];
+            nodes += 1;
+            slots += node.edges.capacity();
+            for e in &node.edges {
+                let c = e.child;
+                if c == NONE || mark[c as usize] == KEEP {
+                    continue;
+                }
+                if self.nodes[c as usize].n >= cutoff {
+                    mark[c as usize] = KEEP;
+                    stack.push(c);
+                } else if mark[c as usize] == DROP {
+                    mark[c as usize] = SHELL;
+                    nodes += 1;
                 }
             }
         }
-        let mut nodes = Vec::with_capacity(order.len());
-        for &id in &order {
-            let mut n = std::mem::replace(&mut self.nodes[id as usize], Node::new(State::new()));
-            for e in &mut n.edges {
+        nodes.div_ceil(CHUNK) * CHUNK * std::mem::size_of::<Node>() + slots * std::mem::size_of::<Edge>()
+    }
+
+    /// Prunes for memory, down to [`SHRINK_TO`] of `max_memory`: the
+    /// lowest visit cutoff that fits, by [`Tree::mark_from_roots`]. A
+    /// shell keeps its N, Q and turns left, so its parents' values stand,
+    /// and the index still finds it from any path. Nodes only shells led
+    /// to are dropped (garbage, unreachable from any root, too). Only
+    /// between batches: nothing may be pending.
+    pub fn shrink(&mut self, max_memory: usize) {
+        assert!(self.batch.is_empty() && self.pending == NONE, "shrink with evaluations pending");
+        let target =
+            ((max_memory as f64 * SHRINK_TO) as usize).saturating_sub(index_bytes(self.index.capacity()));
+        let mut mark = vec![DROP; self.nodes.len()];
+        let mut cutoff = 1u32;
+        loop {
+            if self.mark_from_roots(cutoff, &mut mark) <= target || cutoff == u32::MAX {
+                break;
+            }
+            cutoff = cutoff.saturating_add((cutoff / 2).max(1));
+        }
+        self.shrinks += 1;
+        self.shrink_cutoff = cutoff;
+        self.compact(&mark);
+    }
+
+    /// Drops the nodes `mark` drops and collapses its shells, in place
+    /// (keeping the nodes' order), then renumbers the edges, the index
+    /// and the roots.
+    fn compact(&mut self, mark: &[u8]) {
+        let len = self.nodes.len();
+        let mut remap = vec![NONE; len];
+        let mut j = 0;
+        for i in 0..len {
+            if mark[i] == DROP {
+                continue;
+            }
+            remap[i] = j as u32;
+            if mark[i] == SHELL {
+                let node = &mut self.nodes[i];
+                if !node.edges.is_empty() {
+                    node.collapsed = true;
+                }
+                self.edge_slots -= node.edges.capacity();
+                node.edges = Vec::new();
+            }
+            if i != j {
+                self.nodes.swap(i, j);
+            }
+            j += 1;
+        }
+        for i in j..len {
+            self.edge_slots -= self.nodes[i].edges.capacity();
+        }
+        self.nodes.truncate(j);
+        for i in 0..j {
+            for e in &mut self.nodes[i].edges {
                 if e.child != NONE {
                     e.child = remap[e.child as usize];
+                    debug_assert_ne!(e.child, NONE, "a kept node's child was dropped");
                 }
             }
-            nodes.push(n);
         }
-        self.nodes = nodes;
-        self.index = self.nodes.iter().enumerate().map(|(i, n)| (n.state.key(), i as u32)).collect();
-        self.root = 0;
+        self.index.retain(|_, id| {
+            *id = remap[*id as usize];
+            *id != NONE
+        });
+        self.roots = self.roots.iter().map(|&r| remap[r as usize]).filter(|&r| r != NONE).collect();
+        self.root = if self.root == NONE { NONE } else { remap[self.root as usize] };
         self.pending = NONE;
     }
 
@@ -335,6 +546,9 @@ impl Tree {
     /// the leaves, in the order [`Tree::expand_gathered`] wants their
     /// outputs, and the number of playouts that ended without needing one.
     pub fn gather(&mut self, reps: &impl Repetitions, cfg: &SearchConfig, max: usize) -> (Vec<u32>, u32) {
+        if cfg.max_memory > 0 && self.batch.is_empty() && self.bytes() > cfg.max_memory {
+            self.shrink(cfg.max_memory);
+        }
         let mut done = 0;
         for _ in 0..max {
             match self.playout(reps, cfg) {
@@ -390,7 +604,7 @@ impl Tree {
                 self.backup();
                 return Playout::Done;
             }
-            if !node.evaluated {
+            if !node.evaluated || node.collapsed {
                 self.pending = id;
                 return Playout::Evaluate(id);
             }
@@ -480,7 +694,7 @@ impl Tree {
             }
             let q = if e.n == 0 || e.child == NONE {
                 fpu
-            } else if !self.nodes[e.child as usize].evaluated {
+            } else if !self.nodes[e.child as usize].evaluated || self.nodes[e.child as usize].pending {
                 // Waiting for its evaluation: a virtual loss.
                 -1.0
             } else {
@@ -737,6 +951,7 @@ impl Tree {
             if node.terminal.is_none() && !self.no_proofs {
                 if let Some(w) = node.edges.iter().position(|e| self.edge_won(e)) {
                     let turns = self.edge_turns(&node.edges[w]);
+                    self.edge_slots -= node.edges.capacity() - 1;
                     prove_win(&mut self.nodes[id as usize], w, turns);
                     left = turns;
                     continue;
@@ -764,6 +979,10 @@ impl Tree {
                     }
                 }
             }
+            // A pruned subtree's visits count until new ones replace them.
+            let ghost = node.ghost_n.saturating_sub(n - 1);
+            n += ghost;
+            sum += ghost as f32 * node.ghost_q;
             let node = &mut self.nodes[id as usize];
             node.n = n;
             node.q = sum / n as f32;
@@ -792,12 +1011,23 @@ impl Tree {
         let starts = self.path_starts(id);
         let legal = state.legal_actions(&PathReps { game: reps, path: &starts });
         let node = &mut self.nodes[id as usize];
+        let collapsed = std::mem::take(&mut node.collapsed);
+        if collapsed {
+            // Expanded again after pruning: what its subtree had found
+            // stays as a ghost beside the new children, and so do its
+            // turns left.
+            let (n, q, u) = (node.n, node.q, node.u);
+            node.ghost_n = n.saturating_sub(1);
+            node.ghost_q = if n > 1 { ((q * n as f32 - u) / (n - 1) as f32).clamp(-1.0, 1.0) } else { 0.0 };
+        }
         node.evaluated = true;
-        node.n = 1;
+        node.n = 1 + node.ghost_n;
         node.u = value;
-        node.q = value;
-        node.turns = turns;
-        node.turns_n = 1;
+        node.q = (value + node.ghost_n as f32 * node.ghost_q) / node.n as f32;
+        if !collapsed {
+            node.turns = turns;
+            node.turns_n = 1;
+        }
         if legal.is_empty() {
             // Every continuation is closed off (by repetition): a loss.
             node.terminal = Some(-1.0);
@@ -817,6 +1047,7 @@ impl Tree {
             })
             .collect();
         set_priors(&mut node.edges, 1.0);
+        self.edge_slots += node.edges.capacity();
         // An action that wins at once (the turn ends with our goal, their
         // last rabbit gone, or them immobilized) makes the node a proven
         // win, with no search needed: exact lookahead from the rules.
@@ -825,6 +1056,7 @@ impl Tree {
             .iter()
             .position(|(_, next)| proofs && next.side != state.side && next.terminal_value() == Some(-1.0))
         {
+            self.edge_slots -= node.edges.capacity() - 1;
             prove_win(node, i, 1.0);
         }
         self.backup();
@@ -1090,6 +1322,150 @@ mod tests {
         assert!(tree.nodes.iter().all(|n| !n.pending));
         let best = root.edges.iter().max_by_key(|e| e.n).unwrap();
         assert_eq!(best.action, Action::Step { from: 40, dir: clew_core::Dir::N });
+    }
+
+    /// Runs `playouts` in batches of 16 with a made-up network: a value
+    /// and logits from each position's key, so that the tree is uneven.
+    fn search_hashed(tree: &mut Tree, game: &Game, cfg: &SearchConfig, playouts: u32, rng: &mut Rng) {
+        let mut done = 0u32;
+        let mut prepared = false;
+        while done < playouts {
+            if !prepared && tree.root_node().evaluated {
+                tree.prepare_root(cfg, false, rng);
+                prepared = true;
+            }
+            let (leaves, finished) = tree.gather(&game.reps, cfg, 16);
+            done += finished + leaves.len() as u32;
+            if leaves.is_empty() {
+                continue;
+            }
+            let mut logits = vec![0.0; leaves.len() * NUM_ACTIONS];
+            let mut values = Vec::new();
+            for (k, &id) in leaves.iter().enumerate() {
+                let key = tree.nodes[id as usize].state.key();
+                values.push(((key % 2001) as f32 / 1000.0 - 1.0) * 0.6);
+                for (a, l) in logits[k * NUM_ACTIONS..(k + 1) * NUM_ACTIONS].iter_mut().enumerate() {
+                    *l = ((key.rotate_left(a as u32 % 64) ^ a as u64) % 7) as f32 * 0.5;
+                }
+            }
+            tree.expand_gathered(&game.reps, &logits, &values, &[]);
+        }
+    }
+
+    /// The graph's bookkeeping holds: the index finds every node, edges
+    /// lead to nodes, collapsed nodes have no edges, and each expanded
+    /// node's N counts its edges' visits and what's left of its ghost.
+    fn check_graph(tree: &Tree) {
+        assert_eq!(tree.index.len(), tree.nodes.len());
+        let mut slots = 0;
+        for (i, node) in tree.nodes.iter().enumerate() {
+            assert_eq!(tree.index.get(&node.state.key()), Some(&(i as u32)));
+            slots += node.edges.capacity();
+            assert!(!node.collapsed || node.edges.is_empty());
+            for e in &node.edges {
+                assert!(e.child == NONE || (e.child as usize) < tree.nodes.len());
+            }
+            if node.evaluated && !node.collapsed && node.terminal.is_none() && !node.edges.is_empty() {
+                let visits: u32 = node
+                    .edges
+                    .iter()
+                    .filter(|e| e.child != NONE && tree.nodes[e.child as usize].evaluated)
+                    .map(|e| e.n)
+                    .sum();
+                assert_eq!(node.n, 1 + visits + node.ghost_n.saturating_sub(visits), "node {i}");
+            }
+        }
+        assert_eq!(slots, tree.edge_slots);
+    }
+
+    fn pruning_game() -> Game {
+        use clew_core::convert::from_position;
+        use howdah_arimaa::{Color, Position};
+        let ranks =
+            ["r r  r r", " c dh  m", "  r    e", "        ", "    E   ", "R  H    ", " C D  M ", "R R  R R"];
+        let pos = Position::from_short_string(Color::Gold, &format!("[{}]", ranks.concat())).unwrap();
+        Game::from_state(State::at_turn_start(from_position(&pos), Color::Gold), 0)
+    }
+
+    #[test]
+    fn shrinking_keeps_what_the_root_knows() {
+        let game = pruning_game();
+        let cfg = SearchConfig { prove_wins: false, ..SearchConfig::default() };
+        let mut tree = Tree::new();
+        tree.no_proofs = true;
+        tree.set_root(game.state, &game.reps, usize::MAX);
+        let mut rng = Rng::new(3);
+        search_hashed(&mut tree, &game, &cfg, 6000, &mut rng);
+        check_graph(&tree);
+        let before = tree.bytes();
+        let len = tree.nodes.len();
+        let root = tree.root_node().clone();
+        let children: Vec<(u32, f32)> = root
+            .edges
+            .iter()
+            .filter(|e| e.child != NONE)
+            .map(|e| (tree.nodes[e.child as usize].n, tree.nodes[e.child as usize].q))
+            .collect();
+
+        tree.shrink(before / 3);
+        check_graph(&tree);
+        assert!(tree.shrink_cutoff > 1, "cutoff {}", tree.shrink_cutoff);
+        assert!(tree.bytes() < before / 3, "{} of {before} bytes", tree.bytes());
+        assert!(tree.nodes.len() < len / 2, "{} of {len} nodes", tree.nodes.len());
+        let kept = tree.root_node();
+        assert_eq!((kept.n, kept.q), (root.n, root.q));
+        assert_eq!(kept.edges.len(), root.edges.len());
+        let after: Vec<(u32, f32)> = kept
+            .edges
+            .iter()
+            .filter(|e| e.child != NONE)
+            .map(|e| (tree.nodes[e.child as usize].n, tree.nodes[e.child as usize].q))
+            .collect();
+        assert_eq!(after, children);
+        assert!(tree.nodes.iter().any(|n| n.collapsed));
+
+        // Searching on expands shells again, their ghosts carrying their
+        // old visits, and the cap holds.
+        let cap = before / 3;
+        let cfg = SearchConfig { max_memory: cap, ..cfg };
+        let shrinks = tree.shrinks;
+        search_hashed(&mut tree, &game, &cfg, 6000, &mut rng);
+        check_graph(&tree);
+        assert!(tree.shrinks > shrinks + 1, "{} shrinks", tree.shrinks - shrinks);
+        assert!(tree.bytes() < cap + cap / 4, "{} bytes, cap {cap}", tree.bytes());
+        assert!(tree.nodes.iter().any(|n| n.ghost_n > 0 && !n.collapsed && !n.edges.is_empty()));
+        assert!(tree.root_node().n > root.n + 5000);
+    }
+
+    #[test]
+    fn a_collapsed_root_is_searched_again() {
+        let game = pruning_game();
+        let cfg = SearchConfig { prove_wins: false, ..SearchConfig::default() };
+        let mut tree = Tree::new();
+        tree.no_proofs = true;
+        tree.set_root(game.state, &game.reps, usize::MAX);
+        let mut rng = Rng::new(5);
+        search_hashed(&mut tree, &game, &cfg, 4000, &mut rng);
+        tree.shrink(tree.bytes() / 3);
+        // The most visited shell: a position the search knew something of.
+        let (id, shell) = tree
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.collapsed && n.terminal.is_none())
+            .max_by_key(|(_, n)| n.n)
+            .map(|(i, n)| (i as u32, n.clone()))
+            .unwrap();
+        assert!(shell.n > 1);
+        tree.set_root(shell.state, &game.reps, usize::MAX);
+        assert_eq!(tree.root, id);
+        assert!(!tree.root_node().evaluated);
+        search_hashed(&mut tree, &game, &cfg, 200, &mut rng);
+        check_graph(&tree);
+        let root = tree.root_node();
+        assert!(root.evaluated && !root.collapsed && !root.edges.is_empty());
+        assert_eq!(root.ghost_n, shell.n - 1);
+        assert!(root.n >= shell.n + 150, "{} visits, {} before", root.n, shell.n);
     }
 
     /// Root visits after `playouts` with a network that calls every

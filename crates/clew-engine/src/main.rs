@@ -62,8 +62,12 @@
 //! earlier searches found there (nodes are keyed by the repetition
 //! history, so only what holds for both is shared): `max_visits` then
 //! counts the root's playouts, old and new, and `info nodes` only the
-//! new ones. For analysing a game position by position; memory only
-//! grows (about 120 bytes a playout).
+//! new ones. For analysing a game position by position. `max_memory`
+//! (MB, 0 for no limit, the default) caps the tree: past it the search
+//! prunes the least-visited nodes to 70% of the cap, keeping each pruned
+//! subtree's value and visits at its top node (expanded again, with one
+//! more evaluation, if a playout reaches it), and the searched roots
+//! whole. Without a cap, memory only grows (100–400 bytes a playout).
 //!
 //! `go ponder` searches the opponent's turn until the next command (its
 //! `makemove`, a `stop`, anything but `isready`), with no `bestmove`, so
@@ -413,11 +417,18 @@ impl Aei {
             &mut |a| report(a, side),
         )?;
         let secs = t0.elapsed().as_secs_f64();
+        let (bytes, shrinks, cutoff) = self.player.tree_memory();
         say(&format!(
-            "log playouts {}, value {:+.3}, {:.0} evals/s",
+            "log playouts {}, value {:+.3}, {:.0} evals/s, tree {} MB{}",
             r.playouts,
             r.value,
-            r.evals as f64 / secs.max(1e-9)
+            r.evals as f64 / secs.max(1e-9),
+            bytes >> 20,
+            if shrinks > 0 {
+                format!(", pruned {shrinks} times (last below {cutoff} visits)")
+            } else {
+                String::new()
+            }
         ));
         say(&format!("bestmove {}", r.notation));
         Ok(())
@@ -495,6 +506,11 @@ impl Aei {
                     "whole_setup" => self.player.whole_setup = boolean(name, value)?,
                     "runner_up" => self.player.runner_up = boolean(name, value)?,
                     "keep_tree" => self.player.keep_tree = boolean(name, value)?,
+                    "max_memory" => {
+                        let mb: usize =
+                            value.parse().map_err(|_| format!("{name}: not a number: {value}"))?;
+                        self.player.cfg.max_memory = mb << 20;
+                    }
                     "turns_slope" => {
                         self.player.cfg.turns_slope =
                             value.parse().map_err(|_| format!("{name}: not a number: {value}"))?;

@@ -125,7 +125,14 @@
       "name": "keep_tree",
       "type": "check",
       "default": false,
-      "description": "In analysis, keep the search tree between positions, so analysing a position again continues its search and a later position of the same game starts with what earlier searches found there; max_visits then counts the playouts it already had. Memory only grows, so it's for analysing one game, not for play."
+      "description": "In analysis, keep the search tree between positions, so analysing a position again continues its search and a later position of the same game starts with what earlier searches found there; max_visits then counts the playouts it already had. Memory only grows unless max_memory caps it, so it's for analysing one game, not for play."
+    },
+    {
+      "name": "max_memory",
+      "type": "spin",
+      "default": 0,
+      "min": 0,
+      "description": "The most memory (MB) the search tree may take; 0 for no limit. Past it the search prunes its least-visited nodes, down to 70% of the limit, keeping what each pruned subtree had found at its top node."
     },
     {
       "name": "batch",
