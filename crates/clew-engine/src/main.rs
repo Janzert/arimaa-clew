@@ -46,7 +46,16 @@
 //! playouts as `nodes`, `time`, the playouts' average depth in steps as
 //! `depth` and the deepest as `seldepth` (as Lc0 reports them), and the PV
 //! (later turns after `g`/`s`) twice a second, and answers `stop` with
-//! the PV's first turn. `stop` during play moves now.
+//! the PV's first turn. `stop` during play moves now. With `runner_up` on
+//! (off by default) each report also gives the turn closest to taking
+//! the best one's place: `info runnerup` (the turn, cut short where the
+//! search went no further), `info runnerup_lead` (how many root playouts
+//! the best turn leads it by: the visits gap at the step where the two
+//! turns part, over that step's share of the root's visits, so the gap
+//! itself when they part at the first step), `info runnerup_visits` (its
+//! visits and the best turn's at that step) and `info runnerup_winrate`
+//! (the mover's chance through it, once searched). Of the turn's steps,
+//! the one with the smallest lead gives the runner-up.
 //!
 //! `go ponder` searches the opponent's turn until the next command (its
 //! `makemove`, a `stop`, anything but `isready`), with no `bestmove`, so
@@ -476,6 +485,7 @@ impl Aei {
                             value.parse().map_err(|_| format!("{name}: not a number: {value}"))?;
                     }
                     "whole_setup" => self.player.whole_setup = boolean(name, value)?,
+                    "runner_up" => self.player.runner_up = boolean(name, value)?,
                     "turns_slope" => {
                         self.player.cfg.turns_slope =
                             value.parse().map_err(|_| format!("{name}: not a number: {value}"))?;
@@ -619,6 +629,14 @@ fn report(a: &Analysis, side: &str) {
     }
     if !pv.is_empty() {
         say(&format!("info pv {pv}"));
+    }
+    if let Some(r) = &a.runner_up {
+        say(&format!("info runnerup {}", r.turn));
+        say(&format!("info runnerup_lead {}", r.lead));
+        say(&format!("info runnerup_visits {} {}", r.visits, r.best_visits));
+        if let Some(v) = r.value {
+            say(&format!("info runnerup_winrate {:.3}", win_rate(v)));
+        }
     }
 }
 

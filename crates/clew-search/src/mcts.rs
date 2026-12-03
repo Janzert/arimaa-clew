@@ -613,6 +613,12 @@ impl Tree {
         if e.flips { -q } else { q }
     }
 
+    /// The value of taking an edge, from the view of the side choosing it,
+    /// once its child has been evaluated.
+    pub fn edge_value(&self, e: &Edge) -> Option<f32> {
+        (e.child != NONE && self.nodes[e.child as usize].evaluated).then(|| self.child_q(e))
+    }
+
     /// Turns left in the game after taking an edge to an evaluated child.
     fn edge_turns(&self, e: &Edge) -> f32 {
         self.nodes[e.child as usize].turns + if e.flips { 1.0 } else { 0.0 }

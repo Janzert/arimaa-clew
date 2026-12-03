@@ -116,6 +116,12 @@
       "description": "How decided the game must look for decided_share: the engine's search on its previous turn ended at a value at least this far either way."
     },
     {
+      "name": "runner_up",
+      "type": "check",
+      "default": false,
+      "description": "In analysis, also report the turn closest to replacing the best one: info runnerup, runnerup_lead (root playouts the best turn leads it by), runnerup_visits and runnerup_winrate."
+    },
+    {
       "name": "batch",
       "type": "spin",
       "default": 32,

@@ -86,6 +86,9 @@ pub struct Player {
     /// less stops sooner, and may change the turn played. 0, the default,
     /// is off. Setups always search to their time.
     pub early_stop: f64,
+    /// Analyses also report the runner-up turn ([`Analysis::runner_up`]).
+    /// Off by default: it costs a walk of the turn at each report.
+    pub runner_up: bool,
     /// Search single steps (for nets trained that way, experiment E3).
     single: bool,
     /// Give the net the rules-derived features (experiment E10).
@@ -112,6 +115,7 @@ impl Player {
             whole_turn: true,
             whole_setup: true,
             early_stop: 0.0,
+            runner_up: false,
             single: false,
             features: false,
             input: Vec::new(),
@@ -478,6 +482,7 @@ impl Player {
                 pv: vec![r.notation.clone()],
                 depth: 0,
                 seldepth: 0,
+                runner_up: None,
             });
             return Ok(r);
         }
@@ -673,7 +678,82 @@ impl Player {
             pv,
             depth: (self.tree.depth_sum / self.tree.depth_playouts.max(1)) as usize,
             seldepth: self.tree.depth_max,
+            runner_up: if self.runner_up { self.runner_up_turn(start, reps) } else { None },
         }
+    }
+
+    /// The turn closest to taking the best one's place. Along the best
+    /// turn's path, each decision's lead (the best edge's visits over the
+    /// next's) is scaled to root playouts by the decision's share of the
+    /// root's visits, as [`Player::turn_settled`] counts it; the decision
+    /// with the smallest lead gives the runner-up: its second edge, then
+    /// the most visited path to the end of the turn (or as far as the
+    /// search went). None at a proven root or with nothing to choose.
+    fn runner_up_turn(&self, start: &State, reps: &HashMap<u64, u32>) -> Option<RunnerUp> {
+        let root = self.tree.root_node();
+        if root.terminal.is_some() || !root.evaluated {
+            return None;
+        }
+        let root_n = root.n.max(1) as f64;
+        // (lead, node, its state, the actions to it, best edge, second edge)
+        let mut closest: Option<(f64, u32, State, Vec<Action>, usize, usize)> = None;
+        let mut id = self.tree.root;
+        let mut state = *start;
+        let mut actions = Vec::new();
+        let mut seen = HashSet::new();
+        while seen.insert(id) {
+            let node = &self.tree.nodes[id as usize];
+            let best = self.tree.best_edge(id)?;
+            let second = (0..node.edges.len()).filter(|&i| i != best).max_by(|&a, &b| {
+                let (x, y) = (&node.edges[a], &node.edges[b]);
+                x.n.cmp(&y.n).then(x.prior.total_cmp(&y.prior)).then(b.cmp(&a))
+            });
+            if let Some(second) = second
+                && node.n > 0
+            {
+                let gap = f64::from(node.edges[best].n) - f64::from(node.edges[second].n);
+                let lead = gap * root_n / f64::from(node.n);
+                if closest.as_ref().is_none_or(|c| lead < c.0) {
+                    closest = Some((lead, id, state, actions.clone(), best, second));
+                }
+            }
+            let edge = &node.edges[best];
+            let Some(next) = state.play(edge.action, reps) else { break };
+            actions.push(edge.action);
+            if next.side != start.side || next.is_terminal() || edge.child == NONE {
+                break;
+            }
+            state = next;
+            id = edge.child;
+        }
+        let (lead, id, mut state, mut actions, best, second) = closest?;
+        let node = &self.tree.nodes[id as usize];
+        let (lead_edge, edge) = (&node.edges[best], &node.edges[second]);
+        let (visits, best_visits, value) = (edge.n, lead_edge.n, self.tree.edge_value(edge));
+        // The runner-up's path to the end of the turn.
+        let mut edge = edge;
+        let mut seen = HashSet::new();
+        while let Some(next) = state.play(edge.action, reps) {
+            actions.push(edge.action);
+            if next.side != start.side || next.is_terminal() || edge.child == NONE || !seen.insert(edge.child)
+            {
+                break;
+            }
+            state = next;
+            let child = &self.tree.nodes[edge.child as usize];
+            let Some(b) = self.tree.best_edge(edge.child) else { break };
+            if child.edges[b].n == 0 {
+                break;
+            }
+            edge = &child.edges[b];
+        }
+        Some(RunnerUp {
+            turn: move_notation(start, &actions),
+            lead: lead.round() as u64,
+            visits,
+            best_visits,
+            value,
+        })
     }
 }
 
@@ -717,6 +797,25 @@ pub struct Analysis {
     pub depth: usize,
     /// The deepest playout's depth in steps (Lc0's `seldepth`).
     pub seldepth: usize,
+    /// The turn closest to replacing the best one, when
+    /// [`Player::runner_up`] is on.
+    pub runner_up: Option<RunnerUp>,
+}
+
+/// The runner-up turn of an analysis ([`Player::runner_up`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunnerUp {
+    /// The turn in notation; cut short where the search went no further.
+    pub turn: String,
+    /// How many root playouts the best turn leads it by: the lead in
+    /// visits at the decision where they part, over that decision's share
+    /// of the root's visits (the gap itself at the turn's first step).
+    pub lead: u64,
+    /// The visits of its edge, and of the best turn's, at that decision.
+    pub visits: u32,
+    pub best_visits: u32,
+    /// Its value for the mover, once its edge's child was evaluated.
+    pub value: Option<f32>,
 }
 
 #[cfg(test)]
@@ -879,6 +978,29 @@ mod tests {
             q.make_move(&last.pv[0]).unwrap();
             q.make_move(second).unwrap();
         }
+    }
+
+    #[test]
+    fn analysis_reports_a_runner_up_only_when_asked() {
+        let analyse = |runner_up: bool| {
+            let mut p = opened();
+            p.runner_up = runner_up;
+            let mut last = None;
+            p.analyse(&mut Flat, 2000, 64, 8, &mut || Control::Continue, &mut |a| last = Some(a.clone()))
+                .unwrap();
+            last.unwrap()
+        };
+        assert_eq!(analyse(false).runner_up, None);
+        let a = analyse(true);
+        let r = a.runner_up.expect("a runner-up");
+        assert_ne!(r.turn, a.pv[0]);
+        assert!(r.visits <= r.best_visits);
+        // The lead is at most the gap where the turns part, scaled up by
+        // that step's share of the root's visits, so at least the gap.
+        assert!(r.lead >= u64::from(r.best_visits - r.visits));
+        assert!(r.value.is_none_or(|v| (-1.0..=1.0).contains(&v)));
+        // Two thousand playouts take it to the end of the turn: a legal one.
+        opened().make_move(&r.turn).unwrap();
     }
 
     #[test]
