@@ -108,13 +108,15 @@ fn mirroring_maps_legal_actions_and_planes() {
     assert!(single.iter().any(|s| s.pull_from != clew_core::state::NO_SQ));
     for s in atomic.into_iter().chain(single) {
         let m = s.mirrored();
+        // The history hash isn't mirrored (it hashes the boards as played).
+        let key = |n: State| State { history: 0, ..n }.key();
         let ours: HashSet<(usize, u64)> = s
             .legal_actions(&NoRepetitions)
             .iter()
-            .map(|(a, n)| (a.mirrored().index(), n.mirrored().key()))
+            .map(|(a, n)| (a.mirrored().index(), key(n.mirrored())))
             .collect();
         let theirs: HashSet<(usize, u64)> =
-            m.legal_actions(&NoRepetitions).iter().map(|(a, n)| (a.index(), n.key())).collect();
+            m.legal_actions(&NoRepetitions).iter().map(|(a, n)| (a.index(), key(*n))).collect();
         assert_eq!(ours, theirs, "\n{}", s.board.diagram());
         let n = clew_core::encode::planes(s.single) * 64;
         let mut a = vec![0.0; n];

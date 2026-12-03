@@ -7,7 +7,7 @@ use crate::action::Action;
 use crate::board::{Board, Dir, NKINDS, THEM, US};
 use std::collections::HashMap;
 
-use crate::state::{Phase, State, repetition_key};
+use crate::state::{Phase, State, history_of, repetition_key};
 
 pub const KINDS: [PieceKind; NKINDS] = [
     PieceKind::Rabbit,
@@ -141,12 +141,18 @@ pub fn state_from_game(g: &howdah_arimaa::Game) -> (State, HashMap<u64, u32>) {
     }
     let first = 2usize.saturating_sub(g.start_ply());
     let mut earlier = Vec::new();
+    let mut starts = Vec::new();
     for ply in first..=g.ply_count() {
         let p = g.position_at(ply).unwrap();
-        *reps.entry(repetition_key(&from_position(p), p.side_to_move())).or_insert(0) += 1;
+        let board = from_position(p);
+        let key = repetition_key(&board, p.side_to_move());
+        *reps.entry(key).or_insert(0) += 1;
+        starts.push((key, board.all().count_ones()));
         if ply < g.ply_count() {
             earlier.push(p.clone());
         }
     }
-    (state_from_positions(pos, &earlier, (abs - 2) as u32), reps)
+    let mut s = state_from_positions(pos, &earlier, (abs - 2) as u32);
+    (s.history, s.repeated) = history_of(&starts);
+    (s, reps)
 }

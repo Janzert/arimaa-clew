@@ -8,7 +8,7 @@
 
 use clew_core::board::Board;
 use clew_core::encode::{encode, planes};
-use clew_core::state::{Outcome, Reason, Repetitions, State, repetition_key};
+use clew_core::state::{Outcome, Reason, State};
 use clew_core::{Action, Game, NUM_ACTIONS};
 
 use crate::mcts::{Playout, SearchConfig, Tree};
@@ -173,15 +173,6 @@ pub struct Stats {
     pub check_wrong: u64,
 }
 
-fn repeated_flag(game: &Game, state: &State) -> bool {
-    if state.is_setup() {
-        return false;
-    }
-    let count = game.reps.count(repetition_key(&state.start, state.side));
-    // The current turn's start is already counted once.
-    if state.turn == game.state.turn { count >= 2 } else { count >= 1 }
-}
-
 impl Slot {
     fn new(cfg: &SelfPlayConfig, seed: u64) -> Slot {
         let mut rng = Rng::new(seed);
@@ -306,7 +297,7 @@ impl Slot {
             match self.tree.playout(&self.game.reps, &cfg.search) {
                 Playout::Evaluate(id) => {
                     let state = self.tree.nodes[id as usize].state;
-                    let rep = repeated_flag(&self.game, &state);
+                    let rep = state.repeated;
                     self.mirror = cfg.random_mirror && !state.is_setup() && self.rng.below(2) == 1;
                     encode(&state, rep, self.mirror, &mut self.input);
                     self.waiting = true;
@@ -380,7 +371,7 @@ impl Slot {
             }
             self.pending.push(Pending {
                 state,
-                repeated: repeated_flag(&self.game, &state),
+                repeated: state.repeated,
                 policy,
                 root_q,
                 surprise,

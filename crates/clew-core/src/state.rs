@@ -25,7 +25,8 @@ pub struct Outcome {
 }
 
 /// Counts of earlier positions, for the repetition rule: a turn may not end
-/// on a position (board and side to move) that has stood twice before.
+/// on a position (board and side to move) that has stood twice before. A
+/// search adds the turn starts along its path to the game's.
 pub trait Repetitions {
     fn count(&self, key: u64) -> u32;
 }
@@ -49,6 +50,34 @@ impl<S: std::hash::BuildHasher> Repetitions for std::collections::HashMap<u64, u
 /// to move.
 pub fn repetition_key(board: &Board, side: Color) -> u64 {
     board.hash ^ KEYS.misc[side.index()]
+}
+
+/// The term a position's `nth` occurrence adds to [`State::history`].
+fn occurrence(key: u64, nth: u32) -> u64 {
+    // splitmix64's finalizer.
+    let mut z = key ^ (nth as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// [`State::history`] for a game's turn starts (repetition keys, oldest
+/// first, the current one last; each a board relative to its side to
+/// move, with its piece count).
+pub fn history_of(starts: &[(u64, u32)]) -> (u64, bool) {
+    let Some(&(_, pieces)) = starts.last() else { return (0, false) };
+    // Positions from before the last capture can't stand again.
+    let since = starts.iter().rposition(|&(_, p)| p != pieces).map_or(0, |i| i + 1);
+    let mut counts: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+    let mut h = 0;
+    let mut repeated = false;
+    for &(key, _) in &starts[since..] {
+        let n = counts.entry(key).or_default();
+        *n += 1;
+        h ^= occurrence(key, *n);
+        repeated = *n > 1;
+    }
+    (h, repeated)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -95,6 +124,14 @@ pub struct State {
     /// `pull_from` by a simple step; a weaker enemy beside it may follow.
     pub pull_from: u8,
     pub pull_kind: u8,
+    /// The turn starts since the last capture (positions from before it
+    /// can't stand again), this turn's included, as a multiset hash: what
+    /// the repetition rule needs of the history, so the search graph keys
+    /// it ([`State::key`]). Kept by [`State::for_each_legal`] from the
+    /// counts its `reps` gives; set by whoever builds a state mid-game.
+    pub history: u64,
+    /// This turn's start stood before (the net's repetition input).
+    pub repeated: bool,
 }
 
 /// No square (for the single-step fields).
@@ -130,6 +167,8 @@ impl State {
             push_kind: 0,
             pull_from: NO_SQ,
             pull_kind: 0,
+            history: 0,
+            repeated: false,
         }
     }
 
@@ -157,6 +196,8 @@ impl State {
             push_kind: 0,
             pull_from: NO_SQ,
             pull_kind: 0,
+            history: occurrence(repetition_key(&board, side), 1),
+            repeated: false,
         };
         if !can_move(&board) {
             s.outcome = Some(Outcome { winner: Some(side.opponent()), reason: Reason::Immobilization });
@@ -186,8 +227,10 @@ impl State {
         })
     }
 
-    /// A key for the search graph: everything legal moves and the result
-    /// depend on, apart from repetition history.
+    /// A key for the search graph: everything legal moves, the result and
+    /// the net's repetition input depend on (the history as
+    /// [`State::history`] has it). The earlier turns' boards the net also
+    /// sees aren't in it.
     pub fn key(&self) -> u64 {
         match self.phase {
             Phase::Setup { placed } => self.board.hash ^ KEYS.setup[placed as usize],
@@ -195,6 +238,7 @@ impl State {
                 let mut k = self.board.hash
                     ^ KEYS.steps_left[self.steps_left as usize]
                     ^ self.start.hash.rotate_left(29)
+                    ^ self.history.rotate_left(43)
                     ^ KEYS.misc[2];
                 if self.single {
                     let pending = self.push_to as u64
@@ -242,20 +286,20 @@ impl State {
                 let steps = self.steps_left;
                 for_each_move(&self.board, steps, |a, board| {
                     let left = steps - a.steps();
-                    if left == 0 && !self.can_end_on(board, reps) {
-                        return;
-                    }
                     let mut next = *self;
                     next.board = *board;
                     next.steps_left = left;
                     if left == 0 {
-                        next.end_turn();
+                        let Some(seen) = self.end_count(board, reps) else { return };
+                        next.end_turn_seen(seen);
                     }
                     f(a, next);
                 });
-                if steps < 4 && self.can_end_on(&self.board, reps) {
+                if steps < 4
+                    && let Some(seen) = self.end_count(&self.board, reps)
+                {
                     let mut next = *self;
-                    next.end_turn();
+                    next.end_turn_seen(seen);
                     f(Action::Pass, next);
                 }
             }
@@ -273,10 +317,8 @@ impl State {
         // After a step: the end of the turn, if it was the last (and legal).
         let emit = |f: &mut dyn FnMut(Action, State), a: Action, mut next: State| {
             if next.steps_left == 0 {
-                if !self.can_end_on(&next.board, reps) {
-                    return;
-                }
-                next.end_turn();
+                let Some(seen) = self.end_count(&next.board, reps) else { return };
+                next.end_turn_seen(seen);
             }
             f(a, next);
         };
@@ -355,10 +397,12 @@ impl State {
                 }
             }
         }
-        if steps < 4 && self.can_end_on(&self.board, reps) {
+        if steps < 4
+            && let Some(seen) = self.end_count(&self.board, reps)
+        {
             let mut next = base(self.board);
             next.steps_left = steps;
-            next.end_turn();
+            next.end_turn_seen(seen);
             f(Action::Pass, next);
         }
     }
@@ -381,12 +425,14 @@ impl State {
     }
 
     /// Whether the turn may end with `board`: it must differ from the
-    /// turn's start and not repeat a position for the third time.
-    fn can_end_on(&self, board: &Board, reps: &impl Repetitions) -> bool {
+    /// turn's start and not repeat a position for the third time. Some(the
+    /// times the position has stood before) if it may.
+    fn end_count(&self, board: &Board, reps: &impl Repetitions) -> Option<u32> {
         if board == &self.start {
-            return false;
+            return None;
         }
-        reps.count(repetition_key(&board.flipped(), self.side.opponent())) < 2
+        let n = reps.count(repetition_key(&board.flipped(), self.side.opponent()));
+        (n < 2).then_some(n)
     }
 
     fn after_place(&mut self) {
@@ -402,6 +448,19 @@ impl State {
         self.phase = if placed == 32 { Phase::Move } else { Phase::Setup { placed } };
         self.steps_left = 4;
         self.start = self.board;
+        if placed == 32 {
+            self.history = occurrence(repetition_key(&self.board, self.side), 1);
+        }
+    }
+
+    /// [`State::end_turn`] onto a position that has stood `seen` times
+    /// before: keeps the history.
+    fn end_turn_seen(&mut self, seen: u32) {
+        let captured = self.board.all().count_ones() < self.start.all().count_ones();
+        self.end_turn();
+        let term = occurrence(repetition_key(&self.board, self.side), seen + 1);
+        self.history = if captured { term } else { self.history ^ term };
+        self.repeated = seen > 0;
     }
 
     /// Ends the turn: checks how the game ended, then turns the board to the
@@ -438,7 +497,9 @@ impl State {
 
     /// The state mirrored east to west, a symmetry of the rules. (Setup
     /// states mirror too, but the mirror of one isn't reached in Clew's
-    /// fixed placement order, so training leaves them unmirrored.)
+    /// fixed placement order, so training leaves them unmirrored.) The
+    /// `history` hash stays as it was: mirrors are for training, not the
+    /// search graph.
     pub fn mirrored(&self) -> State {
         State {
             board: self.board.mirrored(),

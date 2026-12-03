@@ -56,12 +56,14 @@
 //! visits and the best turn's at that step) and `info runnerup_winrate`
 //! (the mover's chance through it, once searched). Of the turn's steps,
 //! the one with the smallest lead gives the runner-up. With `keep_tree`
-//! on (off by default) each analysis's tree is kept, unpruned, across
-//! `newgame` and `setposition`, and analysing the same position with the
-//! same history again continues it: `max_visits` then counts the root's
-//! playouts, old and new, and `info nodes` only the new ones. For
-//! analysing a game position by position; memory only grows (about
-//! 120 bytes a playout).
+//! on (off by default) the search tree is kept, unpruned, across
+//! `newgame` and `setposition`, so analysing a position again continues
+//! its search, and a later position of the same game starts with what
+//! earlier searches found there (nodes are keyed by the repetition
+//! history, so only what holds for both is shared): `max_visits` then
+//! counts the root's playouts, old and new, and `info nodes` only the
+//! new ones. For analysing a game position by position; memory only
+//! grows (about 120 bytes a playout).
 //!
 //! `go ponder` searches the opponent's turn until the next command (its
 //! `makemove`, a `stop`, anything but `isready`), with no `bestmove`, so

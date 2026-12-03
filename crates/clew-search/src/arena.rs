@@ -6,8 +6,8 @@
 //! action. Colors alternate by game, so games come in pairs.
 
 use clew_core::encode::{encode, planes};
-use clew_core::state::{Outcome, Reason, State, repetition_key};
-use clew_core::{Game, NUM_ACTIONS, Repetitions};
+use clew_core::state::{Outcome, Reason};
+use clew_core::{Game, NUM_ACTIONS};
 use howdah_arimaa::Color;
 
 use crate::mcts::{Playout, SearchConfig, Tree};
@@ -58,14 +58,6 @@ pub struct Arena {
     batches: [Vec<usize>; 2],
     inputs: [Vec<f32>; 2],
     results: Vec<ArenaResult>,
-}
-
-fn repeated_flag(game: &Game, state: &State) -> bool {
-    if state.is_setup() {
-        return false;
-    }
-    let count = game.reps.count(repetition_key(&state.start, state.side));
-    if state.turn == game.state.turn { count >= 2 } else { count >= 1 }
 }
 
 impl Arena {
@@ -130,7 +122,7 @@ impl Arena {
                 let tree = &slot.trees[p];
                 let mut state = tree.nodes[tree.pending_node() as usize].state;
                 state.features = self.cfg.features[p];
-                let rep = repeated_flag(&slot.game, &state);
+                let rep = state.repeated;
                 slot.mirror = !state.is_setup() && self.rng.below(2) == 1;
                 encode(&state, rep, slot.mirror, &mut self.inputs[p][b * size..(b + 1) * size]);
             }

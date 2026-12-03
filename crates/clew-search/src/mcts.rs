@@ -10,16 +10,35 @@
 //! Values are from the side to move's view, which stays the same through a
 //! turn: the sign flips only on edges that end a turn.
 //!
+//! The repetition rule counts the turn starts along a playout's path as
+//! well as the game's, and a node's key has the history it needs
+//! ([`State::history`]), so nodes merge only where their histories agree
+//! and an edge's child is the same whichever path reaches it.
+//!
 //! One evaluation at a time per tree: the caller runs many trees (games)
 //! side by side and batches their leaves for the network.
 
 use std::collections::HashMap;
 
+use clew_core::state::repetition_key;
 use clew_core::{Action, Repetitions, State};
 
 use crate::rng::Rng;
 
 pub const NONE: u32 = u32::MAX;
+
+/// The game's repetition counts plus the turn starts along a search path
+/// after the root.
+struct PathReps<'a, R: Repetitions> {
+    game: &'a R,
+    path: &'a [u64],
+}
+
+impl<R: Repetitions> Repetitions for PathReps<'_, R> {
+    fn count(&self, key: u64) -> u32 {
+        self.game.count(key) + self.path.iter().filter(|&&k| k == key).count() as u32
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct SearchConfig {
@@ -209,6 +228,19 @@ impl Tree {
         Tree { root: NONE, pending: NONE, ..Default::default() }
     }
 
+    /// The repetition keys of the turn starts on the current path after
+    /// the root, and of `also` if it's one.
+    fn path_starts(&self, also: u32) -> Vec<u64> {
+        let mut out = Vec::new();
+        for id in self.path.iter().map(|&(id, _)| id).chain((also != NONE).then_some(also)) {
+            let s = &self.nodes[id as usize].state;
+            if id != self.root && s.is_turn_start() {
+                out.push(repetition_key(&s.board, s.side));
+            }
+        }
+        out
+    }
+
     fn node_for(&mut self, state: State) -> u32 {
         let key = state.key();
         if let Some(&id) = self.index.get(&key) {
@@ -378,9 +410,11 @@ impl Tree {
             self.path.push((id, e));
             let child = if child == NONE {
                 let state = self.nodes[id as usize].state;
-                let Some(next) = state.play(action, reps) else {
-                    // Legal when the node was expanded, but the game's
-                    // history has grown since (repetition): drop the edge.
+                let starts = self.path_starts(NONE);
+                let Some(next) = state.play(action, &PathReps { game: reps, path: &starts }) else {
+                    // Legal when the node was expanded, but not now (a
+                    // root whose history the key doesn't tell apart, as
+                    // a position set up with none): drop the edge.
                     self.path.pop();
                     self.nodes[id as usize].edges.remove(e);
                     self.backup();
@@ -755,7 +789,8 @@ impl Tree {
         assert_ne!(id, NONE, "no evaluation pending");
         self.pending = NONE;
         let state = self.nodes[id as usize].state;
-        let legal = state.legal_actions(reps);
+        let starts = self.path_starts(id);
+        let legal = state.legal_actions(&PathReps { game: reps, path: &starts });
         let node = &mut self.nodes[id as usize];
         node.evaluated = true;
         node.n = 1;
@@ -928,6 +963,91 @@ mod tests {
         assert!(root.edges.iter().all(|e| e.action != Action::Pass), "pass would end on a third repetition");
         assert!(!root.edges.is_empty());
         assert_eq!(root.terminal, None, "the proof may have used the pass");
+    }
+
+    /// Repetition in the search: on a sparse board, after the game has
+    /// already been back to its start once, every node's edges are the
+    /// turns legal after the game's history plus whichever path reached
+    /// it, and its repetition input is right, so nodes shared by several
+    /// paths are right for each of them.
+    #[test]
+    fn the_search_applies_repetition_along_its_paths() {
+        use clew_core::convert::from_position;
+        use howdah_arimaa::{Color, Position};
+        let ranks =
+            ["r      r", "   e    ", "        ", "        ", "        ", "        ", "   E    ", "R      R"];
+        let pos = Position::from_short_string(Color::Gold, &format!("[{}]", ranks.concat())).unwrap();
+        let mut game = Game::from_state(State::at_turn_start(from_position(&pos), Color::Gold), 0);
+        // Each elephant a step out (d2 and d7 are square 11 to their
+        // side), then back.
+        for dir in [clew_core::Dir::N, clew_core::Dir::N, clew_core::Dir::S, clew_core::Dir::S] {
+            let from = if dir == clew_core::Dir::N { 11 } else { 19 };
+            assert!(game.play(Action::Step { from, dir }));
+            assert!(game.play(Action::Pass));
+        }
+        assert_eq!(game.state.board, game.moves[0].0.board, "back at the start");
+        assert!(game.state.repeated);
+
+        let cfg = SearchConfig { prove_wins: false, ..SearchConfig::default() };
+        let mut tree = Tree::new();
+        tree.no_proofs = true;
+        tree.set_root(game.state, &game.reps, usize::MAX);
+        // A net that likes the elephants' shuffle, so the search follows
+        // it into repetitions.
+        let mut liked = vec![0.0; NUM_ACTIONS];
+        for a in [
+            Action::Step { from: 11, dir: clew_core::Dir::N },
+            Action::Step { from: 19, dir: clew_core::Dir::S },
+            Action::Pass,
+        ] {
+            liked[a.index()] = 6.0;
+        }
+        let mut done = 0;
+        while done < 20_000 {
+            let (leaves, finished) = tree.gather(&game.reps, &cfg, 16);
+            done += finished + leaves.len() as u32;
+            if !leaves.is_empty() {
+                let logits = liked.repeat(leaves.len());
+                tree.expand_gathered(&game.reps, &logits, &vec![0.0; leaves.len()], &[]);
+            }
+        }
+
+        // Every path from the root (up to a bound), with its turn starts.
+        let (mut checked, mut banned, mut repeated) = (0, 0, 0);
+        let mut stack = vec![(tree.root, Vec::<u64>::new())];
+        while let Some((id, mut path)) = stack.pop() {
+            if checked >= 200_000 {
+                break;
+            }
+            let node = &tree.nodes[id as usize];
+            let s = node.state;
+            if id != tree.root && s.is_turn_start() {
+                let key = repetition_key(&s.board, s.side);
+                let before = game.reps.count(key) + path.iter().filter(|&&k| k == key).count() as u32;
+                assert_eq!(s.repeated, before > 0, "repetition input");
+                repeated += usize::from(s.repeated);
+                path.push(key);
+            }
+            if !node.evaluated || node.terminal.is_some() {
+                continue;
+            }
+            checked += 1;
+            let reps = PathReps { game: &game.reps, path: &path };
+            let legal: std::collections::HashSet<Action> =
+                s.legal_actions(&reps).into_iter().map(|(a, _)| a).collect();
+            let edges: std::collections::HashSet<Action> = node.edges.iter().map(|e| e.action).collect();
+            assert_eq!(edges, legal, "a node's edges after its path");
+            let game_only: std::collections::HashSet<Action> =
+                s.legal_actions(&game.reps).into_iter().map(|(a, _)| a).collect();
+            banned += usize::from(game_only != legal);
+            for e in &node.edges {
+                if e.child != NONE {
+                    stack.push((e.child, path.clone()));
+                }
+            }
+        }
+        assert!(banned > 0, "no path ever banned a turn the game alone allows");
+        assert!(repeated > 0, "no position below the root stood before");
     }
 
     /// Gathered batches with virtual loss: distinct leaves per batch, visit
