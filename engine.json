@@ -116,6 +116,42 @@
       "description": "How decided the game must look for decided_share: the engine's search on its previous turn ended at a value at least this far either way."
     },
     {
+      "name": "pace_move",
+      "type": "float",
+      "default": 0,
+      "min": 0,
+      "description": "Play as if at a faster time control than the game's (a pace): its move time in seconds. With pace_move or pace_reserve above 0, each side keeps a reserve of its own under the pace and a turn takes the shorter of its plans under the pace and under the game's time control, within the game's limits. 0 with pace_reserve 0 for off."
+    },
+    {
+      "name": "pace_reserve",
+      "type": "float",
+      "default": 0,
+      "min": 0,
+      "description": "The pace's starting reserve in seconds (see pace_move)."
+    },
+    {
+      "name": "pace_percent",
+      "type": "float",
+      "default": 100,
+      "min": 0,
+      "max": 100,
+      "description": "The percent of a move's unused time the pace banks in its reserve (see pace_move)."
+    },
+    {
+      "name": "pace_max",
+      "type": "float",
+      "default": 0,
+      "min": 0,
+      "description": "The most reserve the pace keeps, in seconds; 0 for no cap (see pace_move)."
+    },
+    {
+      "name": "pace_turntime",
+      "type": "float",
+      "default": 0,
+      "min": 0,
+      "description": "The pace's limit on a turn, in seconds; 0 for none (see pace_move)."
+    },
+    {
       "name": "runner_up",
       "type": "check",
       "default": false,

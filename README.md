@@ -135,7 +135,13 @@ minute; controllers send it) or the `setup_minimum` option, if that's
 more, for controllers that don't. Time management has a few more
 options (`reserve_share`, `reserve_floor`, `early_stop`, `time_factor`,
 `decided_share`); `engine.json` lists every option with a description,
-and the release manifests carry them.
+and the release manifests carry them. A pace (`pace_move`,
+`pace_reserve`, `pace_percent`, `pace_max`, `pace_turntime`, in
+seconds) plays a game as if at a faster time control than its own: each
+side keeps a reserve of its own under the pace, from the time its turns
+take, and a turn takes the shorter of its plans at the pace and at the
+game's time control. pyrimaa's gameroom sets one for a single game with
+`-o pace_move=15 -o pace_reserve=150 …`.
 
 `go ponder` searches through the opponent's turn until its `makemove`
 (or any other command), so the next turn's search starts with what it

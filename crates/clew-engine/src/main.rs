@@ -43,6 +43,20 @@
 //! all of these at their defaults. Only the defaults of `visits` and `setup_visits`
 //! differ from Python's (1600 and 65536 there).
 //!
+//! A pace plays a game as if at a faster time control than its own:
+//! `pace_move`, `pace_reserve`, `pace_percent` (100 by default),
+//! `pace_max` and `pace_turntime`, in seconds, as AEI's `tcmove`,
+//! `tcreserve`, `tcpercent`, `tcmax` and `tcturntime` (0 for none). With
+//! `pace_move` or `pace_reserve` above 0, each side keeps a reserve of its
+//! own under the pace, from `pace_reserve` at `newgame` or `setposition`,
+//! changed after each of its turns by arimaa.com's rules from the turn's
+//! time (`moveused` at `go` and the search's own), and a turn takes the
+//! shorter of its plans under the pace and under the game's time control.
+//! The game's own `tcmax` is then left alone: a game's reserve may grow
+//! past its cap, since the pace spends less than it banks. Setups keep
+//! their `tcsetup` and `setup_minimum` under the pace, as at that time
+//! control.
+//!
 //! With `visits` 0 and no time control, `go` analyses (this engine only,
 //! not Python's): it searches the position until `stop` (or `max_visits`
 //! playouts, or a proven result), sends `info` lines with the score, the
@@ -254,7 +268,35 @@ struct Aei {
     /// gold's then silver's (none since `newgame` or `setposition`).
     last_value: [Option<f32>; 2],
     tc: HashMap<String, f64>,
+    /// The pace, if any (`pace_*`).
+    pace: Pace,
+    /// Each side's reserve under the pace, gold's then silver's (the
+    /// pace's own reserve until a turn changes it).
+    pace_left: [Option<f64>; 2],
     input: Input,
+}
+
+/// A time control to play at instead of the game's (`pace_*`), in
+/// seconds; on when it has move time or reserve.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pace {
+    move_time: f64,
+    reserve: f64,
+    percent: f64,
+    max: f64,
+    turntime: f64,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Pace { move_time: 0.0, reserve: 0.0, percent: 100.0, max: 0.0, turntime: 0.0 }
+    }
+}
+
+impl Pace {
+    fn on(&self) -> bool {
+        self.move_time > 0.0 || self.reserve > 0.0
+    }
 }
 
 /// Command lines, read on their own thread.
@@ -350,7 +392,27 @@ impl Aei {
             let share = planned_share(self.reserve_share, self.decided_share, self.decided_value, value);
             (self.time_factor, share, self.reserve_floor)
         };
-        turn_seconds(&self.tc, self.player.side_to_move(), setup, factor, share, floor)
+        let side = self.player.side_to_move();
+        if !self.pace.on() {
+            return turn_seconds(&self.tc, side, setup, factor, share, floor);
+        }
+        let left = self.pace_left[side_index(side)].unwrap_or(self.pace.reserve);
+        paced_seconds(&self.tc, &self.pace, left, side, setup, factor, share, floor)
+    }
+
+    /// After a turn of `secs` seconds' search: the side's reserve under
+    /// the pace, with the time the turn had used before `go`.
+    fn pace_turn(&mut self, side: &str, in_setup: bool, secs: f64) {
+        if !self.pace.on() {
+            return;
+        }
+        let i = side_index(side);
+        let left = self.pace_left[i].unwrap_or(self.pace.reserve);
+        let used = self.tc.get("moveused").copied().unwrap_or(0.0) + secs;
+        let setup = if in_setup { setup_minimum(&self.tc, self.setup_minimum) } else { 0.0 };
+        let after = pace_after(left, used, &self.pace, in_setup, setup);
+        self.pace_left[i] = Some(after);
+        say(&format!("log pace: {used:.1} s used, reserve {after:.1} s"));
     }
 
     fn go(&mut self) -> Result<(), String> {
@@ -360,6 +422,7 @@ impl Aei {
         }
         let visits = if self.visits == 0 { self.max_visits } else { self.visits };
         let side = self.player.side_to_move();
+        let in_setup = self.player.in_setup();
         let t0 = Instant::now();
         let input = &mut self.input;
         let mut stopped = false;
@@ -375,6 +438,7 @@ impl Aei {
             },
         )?;
         let secs = t0.elapsed().as_secs_f64();
+        self.pace_turn(side, in_setup, secs);
         self.last_value[side_index(side)] = Some(r.value);
         say_value(r.value);
         say(&format!(
@@ -466,6 +530,7 @@ impl Aei {
             "newgame" => {
                 self.player.new_game();
                 self.last_value = [None; 2];
+                self.pace_left = [None; 2];
             }
             "setposition" => {
                 let side = args.first().ok_or("setposition needs a side")?;
@@ -473,6 +538,7 @@ impl Aei {
                 let board = line.find('[').map_or("", |i| line[i..].trim_end());
                 self.player.set_position(side, board)?;
                 self.last_value = [None; 2];
+                self.pace_left = [None; 2];
             }
             "setoption" => {
                 let name = args.get(1).copied().unwrap_or("");
@@ -519,6 +585,21 @@ impl Aei {
                     "decided_value" => {
                         self.decided_value =
                             value.parse().map_err(|_| format!("{name}: not a number: {value}"))?;
+                    }
+                    "pace_move" | "pace_reserve" | "pace_percent" | "pace_max" | "pace_turntime" => {
+                        let v: f64 = if value.is_empty() {
+                            0.0
+                        } else {
+                            value.parse().map_err(|_| format!("{name}: not a number: {value}"))?
+                        };
+                        match name {
+                            "pace_move" => self.pace.move_time = v,
+                            "pace_reserve" => self.pace.reserve = v,
+                            "pace_percent" => self.pace.percent = v,
+                            "pace_max" => self.pace.max = v,
+                            _ => self.pace.turntime = v,
+                        }
+                        self.pace_left = [None; 2];
                     }
                     "whole_setup" => self.player.whole_setup = boolean(name, value)?,
                     "runner_up" => self.player.runner_up = boolean(name, value)?,
@@ -644,6 +725,63 @@ fn turn_seconds(
     budget.min(limit - used - lag).max(0.1)
 }
 
+/// The time-control options for a turn under `pace`: `tc`'s setup
+/// minimum and time used this turn, with the pace's time control and
+/// `left` as `side`'s reserve.
+fn paced_tc(tc: &HashMap<String, f64>, pace: &Pace, side: &str, left: f64) -> HashMap<String, f64> {
+    let mut out: HashMap<String, f64> =
+        ["tcsetup", "moveused"].iter().filter_map(|&k| tc.get(k).map(|&v| (k.to_string(), v))).collect();
+    out.insert("tcmove".into(), pace.move_time);
+    out.insert("tcpercent".into(), pace.percent);
+    out.insert("tcmax".into(), pace.max);
+    out.insert("tcturntime".into(), pace.turntime);
+    out.insert(if side == "g" { "greserve" } else { "sreserve" }.into(), left);
+    out
+}
+
+/// A turn's time under `pace`, with `left` as `side`'s reserve under it:
+/// the shorter of its plans under the pace and under the game's time
+/// control `tc` (the pace's alone with none), the rest as `turn_seconds`.
+/// The game's `tcmax` doesn't push a paced turn to spend.
+#[allow(clippy::too_many_arguments)]
+fn paced_seconds(
+    tc: &HashMap<String, f64>,
+    pace: &Pace,
+    left: f64,
+    side: &str,
+    setup_minimum: f64,
+    factor: f64,
+    share: f64,
+    floor: f64,
+) -> f64 {
+    let mut game = tc.clone();
+    game.remove("tcmax");
+    let real = turn_seconds(&game, side, setup_minimum, factor, share, floor);
+    let paced = turn_seconds(&paced_tc(tc, pace, side, left), side, setup_minimum, factor, share, floor);
+    if real > 0.0 { real.min(paced) } else { paced }
+}
+
+/// A side's reserve under `pace` after a turn of `used` seconds, from
+/// `left`, by arimaa.com's rules: `pace_percent` of the move time left
+/// over is banked, up to `pace_max`, and time past it comes out of the
+/// reserve (never below 0: the pace has no loss on time). A setup's move
+/// time is at least `setup_minimum`, and what it leaves isn't banked.
+fn pace_after(left: f64, used: f64, pace: &Pace, in_setup: bool, setup_minimum: f64) -> f64 {
+    let mv = pace.move_time.max(setup_minimum);
+    let mut reserve = if used > mv {
+        left - (used - mv)
+    } else if in_setup {
+        left
+    } else {
+        left + (mv - used) * (pace.percent / 100.0).clamp(0.0, 1.0)
+    };
+    reserve = reserve.max(0.0);
+    if pace.max > 0.0 {
+        reserve = reserve.min(pace.max.max(left));
+    }
+    reserve
+}
+
 /// An analysis's `info` lines. Turns after the first start with their
 /// side, as AEI's PVs do.
 fn report(a: &Analysis, side: &str) {
@@ -751,6 +889,8 @@ fn run_aei(a: &Args) -> Result<(), String> {
         decided_value: DECIDED_VALUE,
         last_value: [None; 2],
         tc: HashMap::new(),
+        pace: Pace::default(),
+        pace_left: [None; 2],
         input: Input { lines: rx, queued: VecDeque::new(), quit: false },
     };
     while let Some(line) = aei.input.next() {
@@ -1009,6 +1149,73 @@ mod tests {
         // At 100% with a reserve, the margin never binds.
         let usual = tc(&[("tcmove", 2.0), ("greserve", 30.0), ("tcturntime", 10.0)]);
         assert!(close(turn_seconds(&usual, "g", 0.0, 1.0, RESERVE_SHARE, 0.0), 1.7 + 1.5 - 0.3));
+    }
+
+    fn blitz() -> Pace {
+        // 15s/2m30s/100/0/1h/2m30s
+        Pace { move_time: 15.0, reserve: 150.0, percent: 100.0, max: 0.0, turntime: 150.0 }
+    }
+
+    #[test]
+    fn a_pace_plans_at_its_own_time_control() {
+        // A slow game (2m/6m/100/0) at a blitz pace plans as blitz would.
+        let game = tc(&[("tcmove", 120.0), ("greserve", 360.0)]);
+        let paced = paced_seconds(&game, &blitz(), 150.0, "g", 0.0, 1.0, RESERVE_SHARE, 0.0);
+        assert!(close(paced, 12.75 + 7.5 - 0.3));
+        let blitz_game = tc(&[("tcmove", 15.0), ("greserve", 150.0), ("tcturntime", 150.0)]);
+        assert!(close(paced, turn_seconds(&blitz_game, "g", 0.0, 1.0, RESERVE_SHARE, 0.0)));
+        // From its own reserve, not the game's.
+        let low = paced_seconds(&game, &blitz(), 20.0, "s", 0.0, 1.0, RESERVE_SHARE, 0.0);
+        assert!(close(low, 12.75 + 1.0 - 0.3));
+        // The game's limits still hold: a lightning game at a slower pace.
+        let lightning = tc(&[("tcmove", 8.0), ("greserve", 8.0), ("tcpercent", 100.0)]);
+        let slow = Pace { move_time: 120.0, reserve: 360.0, ..Pace::default() };
+        assert!(close(
+            paced_seconds(&lightning, &slow, 360.0, "g", 0.0, 1.0, RESERVE_SHARE, 0.0),
+            turn_seconds(&lightning, "g", 0.0, 1.0, RESERVE_SHARE, 0.0)
+        ));
+        // The game's cap doesn't make it spend: at a full 6m reserve with
+        // a 6m cap, the plain game would use all 2m.
+        let capped = tc(&[("tcmove", 120.0), ("greserve", 360.0), ("tcmax", 360.0)]);
+        assert!(close(turn_seconds(&capped, "g", 0.0, 1.0, RESERVE_SHARE, 0.0), 120.0));
+        assert!(close(paced_seconds(&capped, &blitz(), 150.0, "g", 0.0, 1.0, RESERVE_SHARE, 0.0), paced));
+        // The pace's own cap does (with no reserve share, the plan would
+        // be 12.75 - 0.3).
+        let tight = Pace { max: 150.0, ..blitz() };
+        assert!(close(paced_seconds(&game, &tight, 150.0, "g", 0.0, 1.0, 0.0, 0.0), 15.0));
+        // A setup keeps its minute, as a blitz game's would.
+        let setup = paced_seconds(&game, &blitz(), 150.0, "g", 60.0, 1.0, RESERVE_SHARE, 0.0);
+        assert!(close(setup, 51.0 + 7.5 - 0.3));
+        // No game time control (a bare controller): the pace's alone.
+        assert!(close(
+            paced_seconds(&HashMap::new(), &blitz(), 150.0, "g", 0.0, 1.0, RESERVE_SHARE, 0.0),
+            paced
+        ));
+        // Time used this turn counts against both.
+        let started = tc(&[("tcmove", 120.0), ("greserve", 360.0), ("moveused", 5.0)]);
+        assert!(close(
+            paced_seconds(&started, &blitz(), 150.0, "g", 0.0, 1.0, RESERVE_SHARE, 0.0),
+            paced - 5.0
+        ));
+    }
+
+    #[test]
+    fn a_paced_reserve_follows_arimaa_coms_rules() {
+        let p = blitz();
+        // 5 s of a 15 s move: 10 s banked.
+        assert!(close(pace_after(150.0, 5.0, &p, false, 0.0), 160.0));
+        // 25 s: 10 s from the reserve, which never goes below 0.
+        assert!(close(pace_after(150.0, 25.0, &p, false, 0.0), 140.0));
+        assert!(close(pace_after(4.0, 25.0, &p, false, 0.0), 0.0));
+        // Half banked at 50%, and no more than the cap.
+        let half = Pace { percent: 50.0, max: 155.0, ..p };
+        assert!(close(pace_after(150.0, 5.0, &half, false, 0.0), 155.0));
+        assert!(close(pace_after(140.0, 5.0, &half, false, 0.0), 145.0));
+        // A setup's minute: nothing banked, only time past it spent.
+        assert!(close(pace_after(150.0, 30.0, &p, true, 60.0), 150.0));
+        assert!(close(pace_after(150.0, 70.0, &p, true, 60.0), 140.0));
+        assert!(Pace::default() == Pace { percent: 100.0, ..Pace::default() } && !Pace::default().on());
+        assert!(p.on() && Pace { move_time: 0.0, ..p }.on());
     }
 
     #[test]

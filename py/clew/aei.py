@@ -40,6 +40,16 @@ is the share a move plans instead once the game looks decided: when the
 engine's last search for this side ended at a value of at least
 ``decided_value`` (0.9 by default) either way. Setups keep all of these at
 their defaults.
+A pace (``pace_move``, ``pace_reserve``, ``pace_percent``, 100 by default,
+``pace_max`` and ``pace_turntime``, in seconds, as ``tcmove`` and the rest,
+0 for none) plays a game as if at a faster time control than its own: with
+move time or reserve, each side keeps a reserve of its own under the pace,
+from ``pace_reserve`` at ``newgame`` or ``setposition``, changed after each
+of its turns by arimaa.com's rules from the turn's time (``moveused`` at
+``go`` and the search's own), and a turn takes the shorter of its plans
+under the pace and under the game's time control. The game's own
+``tcmax`` is then left alone: its reserve may grow past the cap. Setups
+keep ``tcsetup`` and ``setup_minimum``, as at that time control.
 With visits 0 and no time control, a turn gets ``FALLBACK_VISITS``. Searches stop at their own deadline;
 ``stop`` is accepted and ignored.
 
@@ -66,6 +76,7 @@ import math
 import os
 import sys
 import threading
+import time
 
 from . import Engine
 from . import devflops
@@ -140,6 +151,109 @@ def say_value(value):
     say(f"info winrate {p:.3f}")
 
 
+def turn_seconds(tc, side, setup, factor, share, floor):
+    """A turn's time from the time-control options ``tc``, for ``side``
+    (``g`` or ``s``), with ``setup`` the least move time this turn gets (0
+    unless it's a setup), or 0 with no time control.
+
+    The plan is 85% of the move time and ``share`` of the reserve
+    (``reserve_share``, 5% by default), times ``factor`` (``time_factor``),
+    both at their defaults in a setup (setups don't stop early). Less of the
+    move time is held back as ``tcpercent`` falls, since only that share
+    of what's left is banked: at 0 the plan is all of it. A time control
+    with no time a move (reserve only, such as 0s/40s) still gets its
+    share of the reserve. A setup's move time is at least ``tcsetup``
+    (or ``setup_minimum``, if more), which a turn time limit doesn't cut
+    short. Out of a setup, with ``reserve_floor`` above 0 and move time,
+    a move plans to leave at least that much reserve (once the reserve is
+    under it, no more than its move time). Out of a setup, when what's
+    left would overflow ``tcmax``, the turn uses at least enough that it
+    doesn't. The turn never goes
+    past the most it can take (move time and reserve, and the turn
+    limit), less a margin for lag. As ``turn_seconds`` in clew-engine."""
+    move_time = tc.get("tcmove", 0.0)
+    reserve = tc.get("greserve" if side == "g" else "sreserve", tc.get("tcreserve", 0.0))
+    if move_time <= 0 and reserve <= 0:
+        return 0.0
+    banked = min(max(tc.get("tcpercent", 100.0) / 100.0, 0.0), 1.0)
+    move = max(move_time, setup)
+    used = tc.get("moveused", 0.0)
+    budget = (move * (1.0 - 0.15 * banked) + reserve * share) * factor - used
+    turntime = tc.get("tcturntime", 0.0)
+    if turntime > 0:
+        budget = min(budget, max(turntime, setup) * 0.85)
+    budget -= 0.3
+    # Out of a setup, with move time, keep ``floor`` seconds of the
+    # reserve back for lag the engine can't see: plan no more of the
+    # reserve than what's above it.
+    if setup <= 0 and move_time > 0 and floor > 0:
+        budget = min(budget, move_time + max(reserve - floor, 0.0) - used)
+    # Unused setup time is never banked, so only a move can overflow.
+    reserve_max = tc.get("tcmax", 0.0)
+    if setup <= 0 and reserve_max > 0 and banked > 0:
+        budget = max(budget, move_time - (reserve_max - reserve) / banked - used)
+    limit = move + reserve
+    if turntime > 0:
+        limit = min(limit, max(turntime, setup))
+    lag = 0.3 + min(0.1 * move, 2.7)
+    return max(min(budget, limit - used - lag), 0.1)
+
+
+PACE_OPTIONS = {"pace_move": "move", "pace_reserve": "reserve", "pace_percent": "percent",
+                "pace_max": "max", "pace_turntime": "turntime"}
+
+
+def no_pace():
+    return {"move": 0.0, "reserve": 0.0, "percent": 100.0, "max": 0.0, "turntime": 0.0}
+
+
+def pace_on(pace):
+    """A pace is on when it has move time or reserve."""
+    return pace["move"] > 0 or pace["reserve"] > 0
+
+
+def paced_tc(tc, pace, side, left):
+    """The time-control options for a turn under ``pace``: ``tc``'s setup
+    minimum and time used this turn, with the pace's time control and
+    ``left`` as ``side``'s reserve. As ``paced_tc`` in clew-engine."""
+    out = {k: tc[k] for k in ("tcsetup", "moveused") if k in tc}
+    out.update(tcmove=pace["move"], tcpercent=pace["percent"], tcmax=pace["max"], tcturntime=pace["turntime"])
+    out["greserve" if side == "g" else "sreserve"] = left
+    return out
+
+
+def paced_seconds(tc, pace, left, side, setup, factor, share, floor):
+    """A turn's time under ``pace``, with ``left`` as ``side``'s reserve
+    under it: the shorter of its plans under the pace and under the game's
+    time control ``tc`` (the pace's alone with none). The game's ``tcmax``
+    doesn't push a paced turn to spend. As ``paced_seconds`` in
+    clew-engine."""
+    game = {k: v for k, v in tc.items() if k != "tcmax"}
+    real = turn_seconds(game, side, setup, factor, share, floor)
+    paced = turn_seconds(paced_tc(tc, pace, side, left), side, setup, factor, share, floor)
+    return min(real, paced) if real > 0 else paced
+
+
+def pace_after(left, used, pace, in_setup, setup):
+    """A side's reserve under ``pace`` after a turn of ``used`` seconds,
+    from ``left``, by arimaa.com's rules: ``pace_percent`` of the move time
+    left over is banked, up to ``pace_max``, and time past it comes out of
+    the reserve (never below 0: the pace has no loss on time). A setup's
+    move time is at least ``setup``, and what it leaves isn't banked. As
+    ``pace_after`` in clew-engine."""
+    move = max(pace["move"], setup)
+    if used > move:
+        reserve = left - (used - move)
+    elif in_setup:
+        reserve = left
+    else:
+        reserve = left + (move - used) * min(max(pace["percent"] / 100.0, 0.0), 1.0)
+    reserve = max(reserve, 0.0)
+    if pace["max"] > 0:
+        reserve = min(reserve, max(pace["max"], left))
+    return reserve
+
+
 class Aei:
     def __init__(self, net, device, visits, setup_visits, lazy=False):
         """With ``lazy``, the net is loaded at the first command after ``aei``."""
@@ -164,6 +278,10 @@ class Aei:
         # side (none since ``newgame`` or ``setposition``).
         self.last_value = {}
         self.tc = {}
+        # The pace (``pace_*``) and each side's reserve under it (the
+        # pace's own until a turn changes it).
+        self.pace = no_pace()
+        self.pace_left = {}
         self.evals = 0
         # Lines read but not yet handled (None at the end of input), so a
         # ponder can see the next command arrive; filled by ``run``'s reader.
@@ -195,56 +313,33 @@ class Aei:
             return tuple(o.float().cpu().numpy() for o in out)
 
     def turn_seconds(self):
-        """Time for this turn from the time control, or 0 for none.
-
-        The plan is 85% of the move time and ``reserve_share`` of the
-        reserve (5% by default), times ``time_factor``, both at their
-        defaults in a setup (setups don't stop early). Less of the
-        move time is held back as ``tcpercent`` falls, since only that share
-        of what's left is banked: at 0 the plan is all of it. A time control
-        with no time a move (reserve only, such as 0s/40s) still gets its
-        share of the reserve. A setup's move time is at least ``tcsetup``
-        (or ``setup_minimum``, if more), which a turn time limit doesn't cut
-        short. Out of a setup, with ``reserve_floor`` above 0 and move time,
-        a move plans to leave at least that much reserve (once the reserve is
-        under it, no more than its move time). Out of a setup, when what's
-        left would overflow ``tcmax``, the turn uses at least enough that it
-        doesn't. The turn never goes
-        past the most it can take (move time and reserve, and the turn
-        limit), less a margin for lag. As ``turn_seconds`` in clew-engine."""
-        setup = max(self.tc.get("tcsetup", 0.0), self.setup_minimum) if self.engine.in_setup() else 0.0
-        move_time = self.tc.get("tcmove", 0.0)
+        """Time for this turn from the time control, or 0 for none: the
+        module's ``turn_seconds`` with this engine's options, or with a pace
+        ``paced_seconds``."""
+        in_setup = self.engine.in_setup()
+        setup = max(self.tc.get("tcsetup", 0.0), self.setup_minimum) if in_setup else 0.0
         side = self.engine.side_to_move()
-        reserve = self.tc.get("greserve" if side == "g" else "sreserve", self.tc.get("tcreserve", 0.0))
-        if move_time <= 0 and reserve <= 0:
-            return 0.0
-        banked = min(max(self.tc.get("tcpercent", 100.0) / 100.0, 0.0), 1.0)
-        move = max(move_time, setup)
-        used = self.tc.get("moveused", 0.0)
-        if self.engine.in_setup():
+        if in_setup:
             factor, share, floor = 1.0, RESERVE_SHARE, 0.0
         else:
             share = planned_share(self.reserve_share, self.decided_share, self.decided_value, self.last_value.get(side))
             factor, floor = self.time_factor, self.reserve_floor
-        budget = (move * (1.0 - 0.15 * banked) + reserve * share) * factor - used
-        turntime = self.tc.get("tcturntime", 0.0)
-        if turntime > 0:
-            budget = min(budget, max(turntime, setup) * 0.85)
-        budget -= 0.3
-        # Out of a setup, with move time, keep ``floor`` seconds of the
-        # reserve back for lag the engine can't see: plan no more of the
-        # reserve than what's above it.
-        if setup <= 0 and move_time > 0 and floor > 0:
-            budget = min(budget, move_time + max(reserve - floor, 0.0) - used)
-        # Unused setup time is never banked, so only a move can overflow.
-        reserve_max = self.tc.get("tcmax", 0.0)
-        if setup <= 0 and reserve_max > 0 and banked > 0:
-            budget = max(budget, move_time - (reserve_max - reserve) / banked - used)
-        limit = move + reserve
-        if turntime > 0:
-            limit = min(limit, max(turntime, setup))
-        lag = 0.3 + min(0.1 * move, 2.7)
-        return max(min(budget, limit - used - lag), 0.1)
+        if not pace_on(self.pace):
+            return turn_seconds(self.tc, side, setup, factor, share, floor)
+        left = self.pace_left.get(side, self.pace["reserve"])
+        return paced_seconds(self.tc, self.pace, left, side, setup, factor, share, floor)
+
+    def pace_turn(self, side, in_setup, secs):
+        """After a turn of ``secs`` seconds' search: the side's reserve
+        under the pace, with the time the turn had used before ``go``."""
+        if not pace_on(self.pace):
+            return
+        left = self.pace_left.get(side, self.pace["reserve"])
+        used = self.tc.get("moveused", 0.0) + secs
+        setup = max(self.tc.get("tcsetup", 0.0), self.setup_minimum) if in_setup else 0.0
+        after = pace_after(left, used, self.pace, in_setup, setup)
+        self.pace_left[side] = after
+        say(f"log pace: {used:.1f} s used, reserve {after:.1f} s")
 
     def go(self):
         seconds = self.turn_seconds()
@@ -252,9 +347,12 @@ class Aei:
         if visits <= 0:
             visits = self.max_visits if seconds > 0 else FALLBACK_VISITS
         side = self.engine.side_to_move()
+        in_setup = self.engine.in_setup()
+        t0 = time.monotonic()
         move, q, playouts = self.engine.search_turn(
             self.evaluate, visits, seconds, self.setup_visits, self.batch
         )
+        self.pace_turn(side, in_setup, time.monotonic() - t0)
         self.last_value[side] = q
         say_value(q)
         say(f"log playouts {playouts}, value {q:+.3f}")
@@ -321,11 +419,13 @@ class Aei:
                 elif cmd == "newgame":
                     self.engine.new_game()
                     self.last_value = {}
+                    self.pace_left = {}
                 elif cmd == "setposition":
                     # The board's empty squares are spaces: keep them as sent.
                     _, side, board = line.strip().split(None, 2)
                     self.engine.set_position(side, board)
                     self.last_value = {}
+                    self.pace_left = {}
                 elif cmd == "setoption":
                     name = args[1] if len(args) > 1 else ""
                     value = args[3] if len(args) > 3 else ""
@@ -361,6 +461,9 @@ class Aei:
                         self.decided_share = float(value)
                     elif name == "decided_value":
                         self.decided_value = float(value)
+                    elif name in PACE_OPTIONS:
+                        self.pace[PACE_OPTIONS[name]] = float(value or 0)
+                        self.pace_left = {}
                     elif name in TIME_OPTIONS:
                         self.tc[name] = float(value or 0)
                 elif cmd == "makemove":

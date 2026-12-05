@@ -272,3 +272,56 @@ def test_the_version_names_the_net(tmp_path):
     # sha256("abc") starts ba7816bf.
     assert engine_version(str(net)) == "0.1.0 net-000894-3.001e+17 ba7816bf"
     assert engine_version("uniform") == "0.1.0 uniform"
+
+
+def test_a_pace_plays_at_its_own_time_control(capsys):
+    """The cases of clew-engine's pace tests, which share the rule, and a
+    paced game's reserve kept across turns."""
+    from clew.aei import RESERVE_SHARE, pace_after, paced_seconds
+
+    close = lambda x, y: abs(x - y) < 1e-9
+    blitz = {"move": 15.0, "reserve": 150.0, "percent": 100.0, "max": 0.0, "turntime": 150.0}
+    game = {"tcmove": 120.0, "greserve": 360.0}
+    paced = paced_seconds(game, blitz, 150.0, "g", 0.0, 1.0, RESERVE_SHARE, 0.0)
+    assert close(paced, 12.75 + 7.5 - 0.3)
+    assert close(paced_seconds(game, blitz, 20.0, "s", 0.0, 1.0, RESERVE_SHARE, 0.0), 12.75 + 1.0 - 0.3)
+    capped = dict(game, tcmax=360.0)
+    assert close(paced_seconds(capped, blitz, 150.0, "g", 0.0, 1.0, RESERVE_SHARE, 0.0), paced), "the game's cap"
+    tight = dict(blitz, max=150.0)
+    assert close(paced_seconds(game, tight, 150.0, "g", 0.0, 1.0, 0.0, 0.0), 15.0), "the pace's cap"
+    assert close(paced_seconds(game, blitz, 150.0, "g", 60.0, 1.0, RESERVE_SHARE, 0.0), 51.0 + 7.5 - 0.3)
+    assert close(paced_seconds({}, blitz, 150.0, "g", 0.0, 1.0, RESERVE_SHARE, 0.0), paced)
+    lightning = {"tcmove": 8.0, "greserve": 8.0}
+    slow = dict(blitz, move=120.0, reserve=360.0, turntime=0.0)
+    assert close(paced_seconds(lightning, slow, 360.0, "g", 0.0, 1.0, RESERVE_SHARE, 0.0), 6.8 + 0.4 - 0.3)
+
+    assert close(pace_after(150.0, 5.0, blitz, False, 0.0), 160.0)
+    assert close(pace_after(150.0, 25.0, blitz, False, 0.0), 140.0)
+    assert close(pace_after(4.0, 25.0, blitz, False, 0.0), 0.0)
+    half = dict(blitz, percent=50.0, max=155.0)
+    assert close(pace_after(150.0, 5.0, half, False, 0.0), 155.0)
+    assert close(pace_after(140.0, 5.0, half, False, 0.0), 145.0)
+    assert close(pace_after(150.0, 30.0, blitz, True, 60.0), 150.0)
+    assert close(pace_after(150.0, 70.0, blitz, True, 60.0), 140.0)
+
+    # Over AEI: a slow game at a fast pace, its reserve kept for each side.
+    a = Aei("uniform", "cpu", visits=0, setup_visits=8)
+    for line in ("newgame", "setoption name pace_move value 1", "setoption name pace_reserve value 2",
+                 "setoption name pace_percent value 0", "setoption name tcmove value 120",
+                 "setoption name tcreserve value 360"):
+        a.handle(line)
+    for _ in range(2):  # setups, at their own visits
+        a.go()
+        a.engine.make_move(bestmove(capsys)[0])
+    assert a.pace_left == {"g": 2.0, "s": 2.0}, "setups bank nothing"
+    planned = a.turn_seconds()
+    assert close(planned, 1.0 + 0.1 - 0.3), "the pace's plan, not the game's"
+    t0 = time.time()
+    a.go()
+    assert time.time() - t0 < planned + 0.5
+    out = capsys.readouterr().out
+    assert "log pace:" in out
+    assert a.pace_left["g"] <= 2.0 and set(a.pace_left) == {"g", "s"}
+    a.handle("setoption name pace_move value 0")
+    a.handle("setoption name pace_reserve value 0")
+    assert a.pace_left == {} and close(a.turn_seconds(), 102.0 + 18.0 - 0.3), "off again: the game's"
