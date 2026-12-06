@@ -908,12 +908,14 @@ impl Tree {
     }
 
     /// The edge to take at node `id`: the most visited (the higher prior on
-    /// a tie, then the first), or, at a proven loss, the one that holds
-    /// out longest.
+    /// a tie, then the first) of those not proven lost, or, at a proven
+    /// loss, the one that holds out longest. An edge proven lost keeps the
+    /// visits it had before its proof, and can still have the most.
     pub fn best_edge(&self, id: u32) -> Option<usize> {
         let node = &self.nodes[id as usize];
         let lost = node.terminal == Some(-1.0) && node.state.terminal_value().is_none();
-        (0..node.edges.len()).max_by(|&a, &b| {
+        let open = node.edges.iter().any(|e| !self.edge_lost(e));
+        (0..node.edges.len()).filter(|&i| !(open && self.edge_lost(&node.edges[i]))).max_by(|&a, &b| {
             let (x, y) = (&node.edges[a], &node.edges[b]);
             let longer = if lost {
                 let turns = |e: &Edge| if e.child == NONE { 0.0 } else { self.edge_turns(e) };
@@ -1612,6 +1614,30 @@ mod tests {
         // Every first step is kept, and one is still chosen.
         assert!(root.edges.len() > 1);
         assert!(tree.best_edge(tree.root).is_some());
+    }
+
+    /// The most visited edge isn't chosen once it is proven lost (its
+    /// visits stay from before the proof), while another edge is open.
+    #[test]
+    fn best_edge_skips_an_edge_proven_lost() {
+        let ranks =
+            ["        ", "        ", "        ", "   r    ", "        ", "        ", "        ", "R      E"];
+        let (mut tree, _) = prove_blind(ranks, 2_000);
+        let root = tree.root;
+        let n = tree.nodes[root as usize].edges.len();
+        let lost = (0..n)
+            .find(|&i| {
+                let e = &tree.nodes[root as usize].edges[i];
+                e.child != NONE && !e.flips && tree.nodes[e.child as usize].evaluated
+            })
+            .expect("a step searched");
+        let child = tree.nodes[root as usize].edges[lost].child as usize;
+        tree.nodes[child].terminal = Some(-1.0);
+        tree.nodes[child].q = -1.0;
+        tree.nodes[root as usize].edges[lost].n = 1_000_000;
+        let best = tree.best_edge(root).unwrap();
+        assert_ne!(best, lost);
+        assert!(!tree.edge_lost(&tree.nodes[root as usize].edges[best]));
     }
 
     /// Gold's rabbit on a3 walks to a7 this turn, and silver's rabbit on
