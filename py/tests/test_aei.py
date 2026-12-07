@@ -83,7 +83,7 @@ def test_aei_is_answered_before_the_net_is_loaded(capsys):
     a = Aei("uniform", "cpu", visits=0, setup_visits=8, lazy=True)
     assert a.handle("aei\n")
     out = capsys.readouterr().out.splitlines()
-    assert out[-1] == "aeiok" and "id version 0.1.0 uniform" in out
+    assert out[-1] == "aeiok" and "id version 0.1.0 [uniform]" in out
     assert a.net is None
     assert a.handle("isready\n")
     assert capsys.readouterr().out.splitlines()[-1] == "readyok"
@@ -270,8 +270,8 @@ def test_the_version_names_the_net(tmp_path):
     net = tmp_path / "net-000894-3.001e+17.pt"
     net.write_bytes(b"abc")
     # sha256("abc") starts ba7816bf.
-    assert engine_version(str(net)) == "0.1.0 net-000894-3.001e+17 ba7816bf"
-    assert engine_version("uniform") == "0.1.0 uniform"
+    assert engine_version(str(net)) == "0.1.0 [net-000894-3.001e+17] ba7816bf"
+    assert engine_version("uniform") == "0.1.0 [uniform]"
 
 
 def test_a_pace_plays_at_its_own_time_control(capsys):

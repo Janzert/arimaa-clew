@@ -1,16 +1,18 @@
 """A net as ONNX, for the standalone engine (``clew-engine``).
 
-    python -m clew.export NET.pt OUT.onnx [--check N]
+    python -m clew.export NET.pt OUT.onnx [--label LABEL] [--check N]
 
 The graph takes ``input`` float32 (batch, planes, 8, 8), with any batch size,
 and returns ``logits`` (batch, NUM_ACTIONS), ``value`` (batch,) in [-1, 1]
 (the value head's tanh is part of it) and ``turns_left`` (batch,), the turns
 left in the game: only what the search uses. The number
 of input planes tells the engine the net's mode (single steps, features).
-Metadata: ``clew_net`` (the checkpoint's file name) and ``clew_flops``
-(nominal FLOPs a position). The exporter's own debugging metadata (stack
-traces with the exporting machine's paths, module names) is dropped, so a
-published net carries nothing but the graph, its weights and those two.
+Metadata: ``clew_net`` (the checkpoint's file name), ``clew_flops``
+(nominal FLOPs a position) and, with ``--label``, ``clew_label``: what
+the engine's ``id version`` calls the net, such as ``r025 9.1e17``. The
+exporter's own debugging metadata (stack traces with the exporting
+machine's paths, module names) is dropped, so a published net carries
+nothing but the graph, its weights and those.
 
 ``--check N`` compares ONNX Runtime's outputs with PyTorch's on N random
 inputs, when onnxruntime is installed.
@@ -38,7 +40,7 @@ class Inference(nn.Module):
         return play_outputs(self.net, x)
 
 
-def export(net_path, out_path):
+def export(net_path, out_path, label=None):
     net = load(net_path, "cpu")
     if not isinstance(net, Net):
         raise SystemExit(f"{net_path}: not a trained net")
@@ -59,10 +61,10 @@ def export(net_path, out_path):
 
     m = onnx.load(out_path)
     strip_debug(m)
-    for key, value in (
-        ("clew_net", os.path.basename(net_path)),
-        ("clew_flops", str(count_flops(net, aux=False))),
-    ):
+    meta = [("clew_net", os.path.basename(net_path)), ("clew_flops", str(count_flops(net, aux=False)))]
+    if label is not None:
+        meta.append(("clew_label", " ".join(label.split())))
+    for key, value in meta:
         p = m.metadata_props.add()
         p.key, p.value = key, value
     onnx.save(m, out_path)
@@ -119,9 +121,10 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("net")
     ap.add_argument("out")
+    ap.add_argument("--label", help="what the engine's id version calls the net, such as 'r025 9.1e17'")
     ap.add_argument("--check", type=int, default=0, metavar="N")
     args = ap.parse_args(argv)
-    model, in_planes = export(args.net, args.out)
+    model, in_planes = export(args.net, args.out, args.label)
     print(f"wrote {args.out}")
     if args.check:
         check(model, in_planes, args.out, args.check)

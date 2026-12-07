@@ -7,9 +7,10 @@
 //!     clew eval [--net NET.onnx] [--backend NAME] N
 //!
 //! Without `--net` it loads `clew.onnx` next to the executable, and
-//! `id version` names the net: Clew's version, the file's stem and the
-//! first 8 hex digits of its sha256 (`0.1.0 net-000894-3.001e+17
-//! 43b6159c`). The AEI
+//! `id version` names the net: Clew's version, the net's label in
+//! brackets (the export's `--label`, `clew_label`; else the checkpoint it
+//! came from, `clew_net`; else the file's stem) and the first 8 hex
+//! digits of its sha256 (`0.1.0 [r025 9.1e17] 1f2e3d4c`). The AEI
 //! options and time handling are those of Python's `clew.aei`: `visits`
 //! (playouts a turn, or a decision with `whole_turn` 0, at most: the time
 //! control still stops it sooner; 0, the default here, searches by time
@@ -218,16 +219,78 @@ fn load(a: &Args) -> Result<(Box<dyn Net>, PathBuf), String> {
     Ok((net, path))
 }
 
-/// `id version`: Clew's version, the net file's stem and the first 8 hex
-/// digits of its sha256 (as in docs/NETS.md's Files table), so analyses
-/// and results from different nets are told apart, even nets whose files
-/// share a name: `0.1.0 net-000894-3.001e+17 43b6159c`.
+/// `id version`: Clew's version, the net's label in brackets and the
+/// first 8 hex digits of its sha256 (as in docs/NETS.md's Files table), so
+/// analyses and results from different nets are told apart, even nets
+/// whose files share a name: `0.1.0 [r025 9.1e17] 1f2e3d4c`. The label is
+/// the export's `clew_label`, else the checkpoint it came from
+/// (`clew_net`, without `.pt`), else the file's stem; one line, without
+/// brackets.
 fn engine_version(path: &std::path::Path, bytes: &[u8]) -> String {
-    let stem =
-        path.file_stem().map(|s| s.to_string_lossy().replace(char::is_whitespace, "_")).unwrap_or_default();
+    let meta = onnx_metadata(bytes);
+    let get = |key: &str| meta.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+    let label = get("clew_label")
+        .or_else(|| get("clew_net").map(|n| n.strip_suffix(".pt").map(str::to_string).unwrap_or(n)))
+        .filter(|l| !l.trim().is_empty())
+        .unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
+    let label = label.split_whitespace().collect::<Vec<_>>().join(" ").replace(['[', ']'], "");
     let digest = hmac_sha256::Hash::hash(bytes);
     let short: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
-    format!("{} {stem} {short}", env!("CARGO_PKG_VERSION"))
+    format!("{} [{label}] {short}", env!("CARGO_PKG_VERSION"))
+}
+
+/// An ONNX file's metadata (`ModelProto.metadata_props`, field 14: entries
+/// of `key` 1 and `value` 2), read from its protobuf without a backend;
+/// empty for anything it can't read.
+fn onnx_metadata(bytes: &[u8]) -> Vec<(String, String)> {
+    /// The fields of one message: number and, for length-delimited ones,
+    /// the bytes (others are skipped); `None` if it doesn't parse.
+    fn fields(mut b: &[u8]) -> Option<Vec<(u64, &[u8])>> {
+        fn varint(b: &mut &[u8]) -> Option<u64> {
+            let mut v = 0u64;
+            for shift in (0..64).step_by(7) {
+                let (&byte, rest) = b.split_first()?;
+                *b = rest;
+                v |= u64::from(byte & 0x7f) << shift;
+                if byte & 0x80 == 0 {
+                    return Some(v);
+                }
+            }
+            None
+        }
+        let mut out = Vec::new();
+        while !b.is_empty() {
+            let tag = varint(&mut b)?;
+            let skip = match tag & 7 {
+                0 => {
+                    varint(&mut b)?;
+                    0
+                }
+                1 => 8,
+                5 => 4,
+                2 => {
+                    let n = usize::try_from(varint(&mut b)?).ok()?;
+                    let body = b.get(..n)?;
+                    out.push((tag >> 3, body));
+                    n
+                }
+                _ => return None,
+            };
+            b = b.get(skip..)?;
+        }
+        Some(out)
+    }
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let Some(model) = fields(bytes) else { return Vec::new() };
+    model
+        .into_iter()
+        .filter(|(n, _)| *n == 14)
+        .filter_map(|(_, entry)| {
+            let f = fields(entry)?;
+            let get = |n| f.iter().find(|(m, _)| *m == n).map(|(_, b)| text(b));
+            Some((get(1)?, get(2).unwrap_or_default()))
+        })
+        .collect()
 }
 
 fn say(line: &str) {
@@ -988,9 +1051,40 @@ mod tests {
     fn the_version_names_the_net() {
         let v = engine_version(std::path::Path::new("nets/net-000894-3.001e+17.onnx"), b"abc");
         // sha256("abc") starts ba7816bf.
-        assert_eq!(v, format!("{} net-000894-3.001e+17 ba7816bf", env!("CARGO_PKG_VERSION")));
+        assert_eq!(v, format!("{} [net-000894-3.001e+17] ba7816bf", env!("CARGO_PKG_VERSION")));
         let other = engine_version(std::path::Path::new("elsewhere/net-000894-3.001e+17.onnx"), b"abd");
         assert_ne!(v, other);
+    }
+
+    /// A model with `entries` as its metadata, after a graph field and an
+    /// `ir_version`, as an ONNX file has them.
+    fn model_with(entries: &[(&str, &str)]) -> Vec<u8> {
+        fn field(n: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = vec![n << 3 | 2, body.len() as u8];
+            out.extend_from_slice(body);
+            out
+        }
+        let mut m = vec![1 << 3, 10]; // ir_version 10
+        m.extend(field(7, b"a graph"));
+        for (k, v) in entries {
+            let mut e = field(1, k.as_bytes());
+            e.extend(field(2, v.as_bytes()));
+            m.extend(field(14, &e));
+        }
+        m
+    }
+
+    #[test]
+    fn the_version_names_the_net_by_its_metadata() {
+        let path = std::path::Path::new("clew.onnx");
+        let net = ("clew_net", "net-002832-9.103e+17.pt");
+        let label = ("clew_label", "r025 9.1e17");
+        let version = |m: &[u8]| engine_version(path, m).split(' ').skip(1).collect::<Vec<_>>().join(" ");
+        let labelled = model_with(&[net, ("clew_flops", "1"), label]);
+        assert!(version(&labelled).starts_with("[r025 9.1e17] "));
+        assert!(version(&model_with(&[net])).starts_with("[net-002832-9.103e+17] "));
+        assert!(version(&model_with(&[])).starts_with("[clew] "));
+        assert!(version(b"\xff not protobuf").starts_with("[clew] "));
     }
 
     #[test]

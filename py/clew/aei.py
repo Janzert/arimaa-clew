@@ -111,19 +111,20 @@ def planned_share(share, decided, threshold, value):
 
 
 def engine_version(net_path):
-    """``id version``: Clew's version, the net file's stem and the first 8
-    hex digits of its sha256 (as in docs/NETS.md's Files table), so
-    results from different nets are told apart, even nets whose files
-    share a name: ``0.1.0 net-000894-3.001e+17 8026739b``. A net that
-    isn't a file (``uniform``) gives its name alone."""
-    stem = "_".join(os.path.splitext(os.path.basename(net_path))[0].split())
+    """``id version``: Clew's version, the net file's stem in brackets and
+    the first 8 hex digits of its sha256 (as in docs/NETS.md's Files
+    table), so results from different nets are told apart, even nets whose
+    files share a name: ``0.1.0 [net-000894-3.001e+17] 8026739b``. A net
+    that isn't a file (``uniform``) gives no digits. As ``engine_version``
+    in clew-engine, which names an ONNX net by its ``clew_label``."""
+    label = " ".join(os.path.splitext(os.path.basename(net_path))[0].split()).replace("[", "").replace("]", "")
     if not os.path.isfile(net_path):
-        return f"{VERSION} {stem}"
+        return f"{VERSION} [{label}]"
     h = hashlib.sha256()
     with open(net_path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
-    return f"{VERSION} {stem} {h.hexdigest()[:8]}"
+    return f"{VERSION} [{label}] {h.hexdigest()[:8]}"
 
 
 def say(line):
