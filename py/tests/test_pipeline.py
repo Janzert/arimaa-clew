@@ -228,6 +228,26 @@ def test_window_keeps_the_newest_shards_across_loads(tmp_path, monkeypatch):
         assert np.allclose(w.probs, expect["weight"] / expect["weight"].sum())
 
 
+def test_batches_sample_the_window_as_rng_choice_would(tmp_path):
+    """make_batch's cached CDF draws the same rows as rng.choice(p=probs)."""
+    r = records()
+    save_shard(str(tmp_path / "000000.npz"), r)
+    w = Window(str(tmp_path))
+    w.load(len(r["z"]))
+    assert w.cdf is not None and w.probs.std() > 0
+    rng_a, rng_b = np.random.default_rng(7), np.random.default_rng(7)
+    for _ in range(5):
+        want = rng_a.choice(w.size, size=64, p=w.probs)
+        got = w.cdf.searchsorted(rng_b.random(64), side="right")
+        assert np.array_equal(got, want)
+    plain = Window.__new__(Window)
+    plain.data, plain.size, plain.probs, plain.cdf = w.data, w.size, w.probs, None
+    a = make_batch(w, 64, np.random.default_rng(9), "cpu")
+    b = make_batch(plain, 64, np.random.default_rng(9), "cpu")
+    for k in a:
+        assert torch.equal(a[k], b[k]), k
+
+
 def test_play_outputs_give_the_turns_left_head_in_turns():
     from clew.model import TURNS_LEFT_SCALE, play_outputs
 

@@ -97,6 +97,7 @@ class Window:
         self.dir = shard_dir
         self.data = None
         self.spans = {}  # shard path -> (start, stop) rows in self.data
+        self.cdf = None
 
     def load(self, total_samples, surprise=True):
         files = sorted(glob.glob(os.path.join(self.dir, "*.npz")))
@@ -144,6 +145,11 @@ class Window:
             # Surprise weighting (KataGo), or uniform sampling.
             w = self.data["weight"].astype(np.float64) if surprise else np.ones(n)
             self.probs = w / w.sum()
+            # make_batch samples by this CDF: what rng.choice(p=probs) does
+            # inside (same draws, same indices), without rebuilding it over
+            # the whole window for every batch.
+            self.cdf = self.probs.cumsum()
+            self.cdf /= self.cdf[-1]
         return self.size
 
 
@@ -160,7 +166,11 @@ def unpack_board(words, mirror_mask):
 
 def make_batch(window, batch_size, rng, device, q_mix=0.5, single=False, mirror_aug=True, features=False):
     d = window.data
-    idx = rng.choice(window.size, size=batch_size, p=window.probs)
+    cdf = getattr(window, "cdf", None)
+    if cdf is not None:
+        idx = cdf.searchsorted(rng.random(batch_size), side="right")
+    else:
+        idx = rng.choice(window.size, size=batch_size, p=window.probs)
     meta = d["meta"][idx]
     setup = meta[:, 1] != 255
     mir = (rng.random(batch_size) < (0.5 if mirror_aug else 0.0)) & ~setup
