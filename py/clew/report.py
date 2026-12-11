@@ -1,10 +1,23 @@
-"""A run's ledger in brief.
+"""A run's ledger in brief, or clew.distill's evaluations.
 
     python -m clew.report RUN_DIR [--every 5]
+    python -m clew.report DISTILL_DIR [--every 5]
+    python -m clew.report DISTILL_DIR DISTILL_DIR... [--net ema|raw]
 
-One line per generation (every n-th): compute, samples, games and their
-length and how they ended (goal, elimination, immobilization, turn cap,
-resignation), throughput, and the main losses.
+For a run (``ledger.jsonl``): one line per generation (every n-th):
+compute, samples, games and their length and how they ended (goal,
+elimination, immobilization, turn cap, resignation), throughput, and the
+main losses.
+
+For a ``clew.distill`` directory (``eval.jsonl``): one line per evaluation,
+the raw net's and the EMA's held-out value and policy loss and their gaps
+(held out minus seen: a net memorizing its window has a wide value gap).
+
+For several ``clew.distill`` directories: each one's evaluation at the
+latest step they all have, side by side (the EMA by default). The b6c64
+directories are the control: each other arm is shown minus the controls'
+mean, and with two or more controls their spread (largest minus smallest)
+is the noise an arm has to beat.
 """
 
 import argparse
@@ -12,16 +25,16 @@ import json
 import os
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser()
-    ap.add_argument("run_dir")
-    ap.add_argument("--every", type=int, default=1)
-    args = ap.parse_args(argv)
-    with open(os.path.join(args.run_dir, "ledger.jsonl")) as f:
-        rows = [json.loads(line) for line in f]
+def read_jsonl(path):
+    with open(path) as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def ledger_report(run_dir, every):
+    rows = read_jsonl(os.path.join(run_dir, "ledger.jsonl"))
     print("gen      FLOP  samples  games turns  gl/el/im/cap/res  evals/s  policy  value   stv  future  pass1")
     for i, e in enumerate(rows):
-        if i % args.every and i != len(rows) - 1:
+        if i % every and i != len(rows) - 1:
             continue
         loss = e.get("loss", {})
         # A resigned game counts only under resigned, not under its reason.
@@ -30,6 +43,116 @@ def main(argv=None):
               f"{e['mean_turns']:5.0f}  {res:>16}  {e['evals_per_s']:7.0f}  {loss.get('policy', 0):6.3f} "
               f"{loss.get('value', 0):6.3f} {loss.get('stv', 0):5.3f} {loss.get('future', 0):7.3f}  "
               f"{e.get('pass_after_one', float('nan')):5.2f}")
+
+
+def distill_info(d):
+    """(config, evaluation rows) of a clew.distill directory."""
+    with open(os.path.join(d, "config.json")) as f:
+        cfg = json.load(f)
+    path = os.path.join(d, "eval.jsonl")
+    return cfg, (read_jsonl(path) if os.path.exists(path) else [])
+
+
+def net_name(cfg):
+    n = cfg["net"]
+    name = f"b{n['blocks']}c{n['channels']}"
+    return name if n.get("block", "res") == "res" else f"{name}-{n['block']}"
+
+
+def distill_report(d, every):
+    cfg, rows = distill_info(d)
+    steps = cfg.get("distill", {}).get("steps", 0)
+    print(f"{os.path.basename(os.path.normpath(d))}: {net_name(cfg)}, seed {cfg.get('seed')}, {steps} steps")
+    if not rows:
+        print("no evaluations yet")
+        return
+    print("  step   done      FLOP | raw: value  policy  gap v    gap p | ema: value  policy  gap v    gap p")
+    for i, e in enumerate(rows):
+        if i % every and i != len(rows) - 1:
+            continue
+        line = f"{e['step']:6d} {e['step'] / max(steps, 1):6.1%} {e['flops']:9.3e}"
+        for name in ("raw", "ema"):
+            r = e.get(name)
+            line += " |     " + (f"{r['held']['value']:.4f}  {r['held']['policy']:.4f}  {r['value_gap']:+.4f}  "
+                                 f"{r['policy_gap']:+.4f}" if r else " " * 34)
+        print(line)
+
+
+def is_control(cfg):
+    n = cfg["net"]
+    return n["blocks"] == 6 and n["channels"] == 64 and n.get("block", "res") == "res"
+
+
+def compare_report(dirs, which):
+    arms = []
+    for d in dirs:
+        cfg, rows = distill_info(d)
+        arms.append((os.path.basename(os.path.normpath(d)), cfg, {e["step"]: e for e in rows}))
+    common = set.intersection(*(set(a[2]) for a in arms))
+    if not common:
+        print("no step that every directory has evaluated yet; latest steps: "
+              + ", ".join(f"{name} {max(ev) if ev else 0}" for name, _, ev in arms))
+        return
+    step = max(common)
+    print(f"{which} nets at step {step} (the latest all have evaluated)")
+
+    def get(arm):
+        e = arm[2][step]
+        return e.get(which) or e["raw"]
+
+    print(f"{'arm':16s} {'net':8s} seed   done  held value  policy   gap v    gap p")
+    for name, cfg, ev in arms:
+        r = get((name, cfg, ev))
+        steps = cfg.get("distill", {}).get("steps", 0)
+        print(f"{name:16s} {net_name(cfg):8s} {cfg.get('seed', ''):>4} {step / max(steps, 1):6.1%}"
+              f"      {r['held']['value']:.4f}  {r['held']['policy']:.4f}  {r['value_gap']:+.4f}  {r['policy_gap']:+.4f}")
+    controls = [get(a) for a in arms if is_control(a[1])]
+    if not controls:
+        print("no b6c64 control among them")
+        return
+    mean = {k: sum(c["held"][k] for c in controls) / len(controls) for k in ("value", "policy")}
+    gap = sum(c["value_gap"] for c in controls) / len(controls)
+    spread = None
+    if len(controls) > 1:
+        spread = {k: max(c["held"][k] for c in controls) - min(c["held"][k] for c in controls)
+                  for k in ("value", "policy")}
+        print(f"control ({len(controls)} seeds): value {mean['value']:.4f}, policy {mean['policy']:.4f}; "
+              f"spread value {spread['value']:.4f}, policy {spread['policy']:.4f}")
+    else:
+        print(f"control (1 seed, no spread yet): value {mean['value']:.4f}, policy {mean['policy']:.4f}")
+    others = [a for a in arms if not is_control(a[1])]
+    if not others:
+        return
+    print("minus the control's mean (negative is better):")
+    for a in others:
+        r = get(a)
+        dv, dp = r["held"]["value"] - mean["value"], r["held"]["policy"] - mean["policy"]
+        line = f"  {a[0]:16s} value {dv:+.4f}  policy {dp:+.4f}  value gap {r['value_gap'] - gap:+.4f} wider"
+        if spread is not None:
+            ahead = dv < -spread["value"] and dp < -spread["policy"]
+            line += f"; ahead by more than the spread on both: {'yes' if ahead else 'no'}"
+        print(line)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("dirs", nargs="+", metavar="DIR")
+    ap.add_argument("--every", type=int, default=1)
+    ap.add_argument("--net", choices=("ema", "raw"), default="ema", help="which net to compare (several dirs)")
+    args = ap.parse_args(argv)
+    if len(args.dirs) == 1:
+        d = args.dirs[0]
+        if os.path.exists(os.path.join(d, "ledger.jsonl")):
+            ledger_report(d, args.every)
+        elif os.path.exists(os.path.join(d, "config.json")) and "distill" in distill_info(d)[0]:
+            distill_report(d, args.every)
+        else:
+            raise SystemExit(f"{d} has neither a run's ledger.jsonl nor a clew.distill config.json")
+        return
+    for d in args.dirs:
+        if not os.path.exists(os.path.join(d, "config.json")) or "distill" not in distill_info(d)[0]:
+            raise SystemExit(f"{d} isn't a clew.distill directory; several directories compare those only")
+    compare_report(args.dirs, args.net)
 
 
 if __name__ == "__main__":
