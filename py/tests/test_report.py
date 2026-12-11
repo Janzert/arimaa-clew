@@ -55,3 +55,19 @@ def test_compare_with_one_control_and_none(tmp_path, capsys):
 def test_not_a_distill_dir(tmp_path):
     with pytest.raises(SystemExit):
         report.main([str(tmp_path)])
+
+
+def test_several_skip_what_isnt_a_distill_dir(tmp_path, capsys):
+    wide = arm(tmp_path, "e6s-b6c96", 6, 96, 1, [(0.30, 2.1)])
+    c1 = arm(tmp_path, "e6s-b6c64-s1", 6, 64, 1, [(0.31, 2.2)])
+    log = tmp_path / "e6s-b6c96.log"
+    log.write_text("a log\n")
+    report.main([wide, str(log), c1])
+    cap = capsys.readouterr()
+    assert "skipped" in cap.err and "e6s-b6c96.log" in cap.err
+    assert "at step 10" in cap.out
+    # One directory left: its own report.
+    report.main([wide, str(log)])
+    assert "b6c96, seed 1, 30 steps" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        report.main([str(log), str(tmp_path / "missing")])

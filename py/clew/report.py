@@ -13,7 +13,8 @@ For a ``clew.distill`` directory (``eval.jsonl``): one line per evaluation,
 the raw net's and the EMA's held-out value and policy loss and their gaps
 (held out minus seen: a net memorizing its window has a wide value gap).
 
-For several ``clew.distill`` directories: each one's evaluation at the
+For several ``clew.distill`` directories (other paths among them, such as
+the arms' log files a glob catches, are skipped with a warning): each one's evaluation at the
 latest step they all have, side by side (the EMA by default). The b6c64
 directories are the control: each other arm is shown minus the controls'
 mean, and with two or more controls their spread (largest minus smallest)
@@ -23,6 +24,7 @@ is the noise an arm has to beat.
 import argparse
 import json
 import os
+import sys
 
 
 def read_jsonl(path):
@@ -149,10 +151,20 @@ def main(argv=None):
         else:
             raise SystemExit(f"{d} has neither a run's ledger.jsonl nor a clew.distill config.json")
         return
+    # A glob such as e6s-* also catches the arms' log files: skip anything
+    # that isn't a clew.distill directory, with a warning.
+    dirs = []
     for d in args.dirs:
-        if not os.path.exists(os.path.join(d, "config.json")) or "distill" not in distill_info(d)[0]:
-            raise SystemExit(f"{d} isn't a clew.distill directory; several directories compare those only")
-    compare_report(args.dirs, args.net)
+        if os.path.isdir(d) and os.path.exists(os.path.join(d, "config.json")) and "distill" in distill_info(d)[0]:
+            dirs.append(d)
+        else:
+            print(f"skipped {d}: not a clew.distill directory", file=sys.stderr)
+    if not dirs:
+        raise SystemExit("no clew.distill directories among them")
+    if len(dirs) == 1:
+        distill_report(dirs[0], args.every)
+    else:
+        compare_report(dirs, args.net)
 
 
 if __name__ == "__main__":
