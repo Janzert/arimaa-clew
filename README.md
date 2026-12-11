@@ -106,6 +106,10 @@ Rust (stable) and Python 3.10 or later with PyTorch:
 Then:
 
     python -m clew.run RUN_DIR --config CONFIG.json     # self-play and training
+    python -m clew.distill OUT --shards RUN/shards --config CONFIG.json
+                                                        # a net trained on a run's records
+    python -m clew.run RUN_DIR --config CONFIG.json --init OUT/state.pt \
+        --shards RUN/shards --init-flops F              # a run grown from that net
     python -m clew.match NET_A NET_B --games 200        # nets against each other
     python -m clew.ladder RUN_DIR                       # a run's Elo against compute
     python -m clew.compare RUN_A RUN_B                  # two runs at equal compute

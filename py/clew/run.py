@@ -1,6 +1,17 @@
 """A training run: self-play and training in turns, on one GPU.
 
     python -m clew.run RUN_DIR [--config CONFIG.json] [--max-hours H]
+        [--init NET_OR_STATE.pt --shards OTHER/shards --init-flops F]
+
+``--init`` starts a new run from given weights instead of random ones (E6 at
+scale: a net trained by ``clew.distill`` on another run's records): a
+``state.pt`` gives the raw weights and its EMA, a saved net its weights for
+both. ``--shards`` links another run's shards in as this run's first window,
+and the run goes on from that run's sample count and generation numbers, so
+its window is the one that run would have had. Its compute starts at
+``--init-flops`` (the other run's) plus the init file's ``distill_flops``.
+These apply only when RUN_DIR has no ``state.pt`` yet; a resumed run ignores
+them.
 
 RUN_DIR keeps ``config.json``, ``shards/`` (self-play records), ``nets/``
 (nets saved at log-spaced training compute, and the last one; ``nets/dense/``
@@ -23,7 +34,7 @@ import torch
 from . import FEATURE_PLANES, NUM_ACTIONS, NUM_PLANES, NUM_PLANES_SINGLE, SelfPlay
 
 PASS_INDEX = NUM_ACTIONS - 1
-from .data import FIELDS, Window, _concat, make_batch, save_shard
+from .data import FIELDS, Window, _concat, make_batch, save_shard, shard_files, source_samples
 from .model import GraphedInference, Net, NetConfig, count_flops
 from .train import LossWeights, ema_decay, ema_update, make_optimizer, train_step
 
@@ -181,13 +192,58 @@ def due_saves(st, total, tc, stop):
     return out
 
 
+def init_run(run_dir, cfg, args, model, ema, st, device):
+    """Start a fresh run from ``args.init``'s weights and ``args.shards``'
+    records (see the module's doc). Updates ``model``, ``ema``, ``st`` and
+    ``cfg`` in place."""
+    saved = torch.load(args.init, map_location=device, weights_only=False)
+    theirs = {k: v for k, v in saved["cfg"]["net"].items() if k != "in_planes"}
+    ours = {k: v for k, v in cfg["net"].items() if k != "in_planes"}
+    if theirs != ours:
+        raise SystemExit(f"--init net {theirs} differs from the config's {ours}")
+    model.load_state_dict(saved["model"])
+    if ema is not None:
+        # A state.pt's raw weights train on; its EMA (or, from a saved net,
+        # the same weights) plays. The EMA's step count carries over, so its
+        # decay doesn't warm up again from a fast-moving start.
+        ema.load_state_dict(saved.get("ema") or saved["model"])
+        st["train_samples"] = int(saved.get("st", {}).get("train_samples", 0))
+    st["init_flops"] = float(args.init_flops) + float(saved.get("distill_flops", saved.get("st", {}).get("distill_flops", 0.0)))
+    info = {"net": os.path.abspath(args.init), "init_flops": st["init_flops"]}
+    if args.shards:
+        files = shard_files(args.shards)
+        if not files:
+            raise SystemExit(f"no shards in {args.shards}")
+        dest = os.path.join(run_dir, "shards")
+        for f in files:
+            link = os.path.join(dest, os.path.basename(f))
+            if not os.path.lexists(link):
+                os.symlink(os.path.abspath(f), link)
+        # New shards are named by generation and must sort after the
+        # linked ones, so the window takes them as the newest.
+        st["generation"] = int(os.path.splitext(os.path.basename(files[-1]))[0]) + 1
+        st["samples"] = int(args.init_samples or source_samples(args.shards, files))
+        info.update({"shards": os.path.abspath(args.shards), "samples": st["samples"],
+                     "first_generation": st["generation"]})
+    cfg["init"] = info
+    log(f"started from {args.init}: {info}")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("run_dir")
     ap.add_argument("--config")
     ap.add_argument("--max-hours", type=float, default=0)
     ap.add_argument("--max-flops", type=float, default=0)
+    ap.add_argument("--init", help="a state.pt or saved net to start a new run from")
+    ap.add_argument("--shards", help="another run's shards directory, linked in as the first window (with --init)")
+    ap.add_argument("--init-flops", type=float, default=0.0,
+                    help="compute behind --init and --shards, counted into this run's FLOPs")
+    ap.add_argument("--init-samples", type=int, default=0,
+                    help="the --shards run's samples so far (default: its ledger, or counted)")
     args = ap.parse_args(argv)
+    if args.shards and not args.init:
+        ap.error("--shards needs --init")
     os.makedirs(os.path.join(args.run_dir, "shards"), exist_ok=True)
     os.makedirs(os.path.join(args.run_dir, "nets"), exist_ok=True)
     cfg_path = os.path.join(args.run_dir, "config.json")
@@ -239,6 +295,13 @@ def main(argv=None):
         else:
             log(f"EMA of the weights (decay {decay}, warmup {warmup}) starts from the current weights")
         ema.requires_grad_(False)
+    if args.init:
+        if os.path.exists(state_path):
+            log("--init ignored: the run has started already")
+        else:
+            init_run(args.run_dir, cfg, args, model, ema, st, device)
+            with open(cfg_path, "w") as f:
+                json.dump(cfg, f, indent=2)
     play = ema if ema is not None else model
     log(f"net {cfg['net']}: {infer_flops / 1e6:.1f} MFLOP per evaluation, {train_flops / 1e6:.1f} per training forward")
     spc = {k: v for k, v in cfg["selfplay"].items() if not k.startswith("_")}
@@ -282,12 +345,13 @@ def main(argv=None):
             st["train_flops"] += 3.0 * steps * tc["batch"] * train_flops
         t2 = time.time()
         st["generation"] += 1
-        total = st["selfplay_flops"] + st["train_flops"]
+        total = st.get("init_flops", 0.0) + st["selfplay_flops"] + st["train_flops"]
         game_n = max(1, stats["games"] - games0)
         entry = {
             "generation": st["generation"],
             "time": time.time(),
             "flops": total,
+            "init_flops": st.get("init_flops", 0.0),
             "selfplay_flops": st["selfplay_flops"],
             "train_flops": st["train_flops"],
             "samples": st["samples"],

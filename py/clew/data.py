@@ -6,8 +6,9 @@ saved as compressed ``.npz`` shards. Training samples the newest shards
 a random east-west mirror per sample.
 """
 
-import os
 import glob
+import json
+import os
 
 import numpy as np
 import torch
@@ -56,6 +57,32 @@ def window_size(total, c=250_000, alpha=0.75, beta=0.4):
     return int(c * (1 + beta * ((total / c) ** alpha - 1) / alpha))
 
 
+def shard_files(shard_dir):
+    """A run's shards, oldest first: ``NNNNNN.npz`` by generation (a
+    half-written ``.tmp.npz`` is left out)."""
+    return sorted(f for f in glob.glob(os.path.join(shard_dir, "*.npz"))
+                  if os.path.basename(f)[:-4].isdigit())
+
+
+def source_samples(shard_dir, files):
+    """The source run's samples so far: its ledger's last count, or the
+    shards' rows counted."""
+    ledger = os.path.join(os.path.dirname(os.path.abspath(shard_dir)), "ledger.jsonl")
+    if os.path.exists(ledger):
+        last = None
+        with open(ledger) as f:
+            for line in f:
+                if line.strip():
+                    last = line
+        if last is not None:
+            return int(json.loads(last)["samples"])
+    n = 0
+    for f in files:
+        with np.load(f) as z:
+            n += len(z["z"])
+    return n
+
+
 def _concat_field(k, arrs):
     if k not in ("policy_idx", "policy_p"):
         return np.concatenate(arrs)
@@ -93,14 +120,17 @@ class Window:
     the next, so memory is about one copy of the window plus one field.
     """
 
-    def __init__(self, shard_dir):
+    def __init__(self, shard_dir, files=None):
+        """``files``, if given, are the shards to choose from (oldest
+        first) instead of every shard in ``shard_dir``."""
         self.dir = shard_dir
+        self.files = list(files) if files is not None else None
         self.data = None
         self.spans = {}  # shard path -> (start, stop) rows in self.data
         self.cdf = None
 
     def load(self, total_samples, surprise=True):
-        files = sorted(glob.glob(os.path.join(self.dir, "*.npz")))
+        files = self.files if self.files is not None else sorted(glob.glob(os.path.join(self.dir, "*.npz")))
         want = window_size(total_samples)
         chosen, fresh, n = [], {}, 0
         for f in reversed(files):
