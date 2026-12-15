@@ -644,6 +644,99 @@ impl Player {
         true
     }
 
+    /// A diagnostic for the search last run from the current position
+    /// (by [`Player::ponder`]): the turn the most visited path plays
+    /// against the most visited turn, counting each turn's visits as the
+    /// sum of the turn-ending edges' visits into its final position over
+    /// every order that reached it. None in a setup, at a proven root or
+    /// before a search.
+    pub fn turn_choice(&self) -> Option<TurnChoice> {
+        let (start, reps) = self.clew_state();
+        let start = start.with_single(self.single);
+        if self.tree.root == NONE || start.is_setup() {
+            return None;
+        }
+        let root = self.tree.root_node();
+        if root.terminal.is_some() || !root.evaluated || root.state != start {
+            return None;
+        }
+        // Final position node -> (visits, the mover's value, actions of the
+        // first order found).
+        let mut turns: HashMap<u32, (u64, f32, Vec<Action>)> = HashMap::new();
+        let mut seen = HashSet::new();
+        let mut stack = vec![(self.tree.root, start, Vec::<Action>::new())];
+        let mut nodes = 0usize;
+        while let Some((id, state, path)) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            nodes += 1;
+            let node = &self.tree.nodes[id as usize];
+            for e in &node.edges {
+                if e.n == 0 || e.child == NONE {
+                    continue;
+                }
+                let Some(next) = state.play(e.action, &reps) else { continue };
+                let mut p = path.clone();
+                p.push(e.action);
+                if e.flips || next.side != start.side || next.is_terminal() {
+                    let q = self.tree.edge_value(e).unwrap_or(0.0);
+                    let t = turns.entry(e.child).or_insert((0, q, p));
+                    t.0 += u64::from(e.n);
+                } else {
+                    stack.push((e.child, next, p));
+                }
+            }
+        }
+        // The most visited path.
+        let mut id = self.tree.root;
+        let mut state = start;
+        let mut greedy = None;
+        let mut actions = Vec::new();
+        let mut path_seen = HashSet::new();
+        while path_seen.insert(id) {
+            let node = &self.tree.nodes[id as usize];
+            let Some(b) = self.tree.best_edge(id) else { break };
+            let e = &node.edges[b];
+            if e.n == 0 || e.child == NONE {
+                break;
+            }
+            let Some(next) = state.play(e.action, &reps) else { break };
+            actions.push(e.action);
+            if e.flips || next.side != start.side || next.is_terminal() {
+                greedy = Some(e.child);
+                break;
+            }
+            state = next;
+            id = e.child;
+        }
+        let total: u64 = turns.values().map(|t| t.0).sum();
+        let mut ranked: Vec<_> = turns.iter().collect();
+        ranked.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(b.1.1.total_cmp(&a.1.1)));
+        let (best_id, best) = ranked.first().map(|(k, v)| (**k, *v))?;
+        let (greedy_visits, greedy_q, greedy_rank) = match greedy.and_then(|g| turns.get(&g).map(|t| (g, t)))
+        {
+            Some((g, t)) => (t.0, Some(t.1), ranked.iter().position(|(k, _)| **k == g)),
+            None => (0, None, None),
+        };
+        Some(TurnChoice {
+            root_visits: root.n,
+            turn_visits: total,
+            turns: turns.len(),
+            nodes,
+            complete: greedy.is_some(),
+            same: greedy == Some(best_id),
+            greedy: move_notation(&start, &actions),
+            greedy_visits,
+            greedy_q,
+            greedy_rank,
+            best: move_notation(&start, &best.2),
+            best_visits: best.0,
+            best_q: best.1,
+            second_visits: ranked.get(1).map_or(0, |t| t.1.0),
+        })
+    }
+
     /// What the analysis knows: the root's value and its principal
     /// variation, the most visited edge at each node from the root.
     fn analysis(
@@ -787,6 +880,31 @@ const EARLY_STOP_AFTER: f64 = 0.1;
 
 /// The longest PV reported, in steps.
 const MAX_PV_STEPS: usize = 64;
+
+/// [`Player::turn_choice`]'s comparison.
+#[derive(Clone, Debug)]
+pub struct TurnChoice {
+    pub root_visits: u32,
+    /// Visits that reached the end of the turn, over all turns.
+    pub turn_visits: u64,
+    /// Distinct final positions with a visit.
+    pub turns: usize,
+    /// Nodes inside the turn with a visit.
+    pub nodes: usize,
+    /// The most visited path reached the end of the turn.
+    pub complete: bool,
+    /// It ends where the most visited turn does.
+    pub same: bool,
+    pub greedy: String,
+    pub greedy_visits: u64,
+    pub greedy_q: Option<f32>,
+    /// 0 for the most visited turn.
+    pub greedy_rank: Option<usize>,
+    pub best: String,
+    pub best_visits: u64,
+    pub best_q: f32,
+    pub second_visits: u64,
+}
 
 /// What an analysis caller wants next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
