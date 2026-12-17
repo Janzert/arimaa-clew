@@ -1,6 +1,0 @@
-{
-  "_comment": "E6 at scale: a 6-block, 96-channel net (2.2x b6c64 (138 against 64 MFLOP)'s FLOPs an evaluation) on the default recipe (EMA, warm-up, resignation). Meant to start from weights trained on r025's replay window, not from random: from scratch at 1e17 the bigger net (r011) was starved of games.",
-  "net": {"blocks": 6, "channels": 96},
-  "selfplay": {"games": 768, "full_visits": 200, "fast_visits": 40, "turn_cap": 300, "max_nodes": 3000},
-  "train": {"shard_samples": 20000, "min_samples": 20000, "lr": 0.01, "reuse": 8.0}
-}

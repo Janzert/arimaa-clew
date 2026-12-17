@@ -1,5 +1,0 @@
-{
-  "_comment": "E6 control for the 3e-4 transformer arms: the default net with AdamW at 3e-4, otherwise r009's recipe (the EMA off).",
-  "selfplay": {"games": 768, "full_visits": 200, "fast_visits": 40, "turn_cap": 300, "max_nodes": 3000},
-  "train": {"shard_samples": 20000, "min_samples": 20000, "lr": 0.0003, "optimizer": "adamw", "reuse": 8.0, "ema": 0.0}
-}
