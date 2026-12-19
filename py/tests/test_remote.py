@@ -198,3 +198,31 @@ def test_worker_waits_out_a_pause_before_starting(tmp_path):
                  "--pause-cmd", f"{py} \"open(r'{stop}', 'w')\"",
                  "--play-cmd", f"{py} \"open(r'{tmp_path / 'played'}', 'w')\""])
     assert not (tmp_path / "played").exists() and not os.listdir(rd / "incoming")
+
+
+def test_worker_holds_once_far_ahead_of_the_run_until_a_newer_net(tmp_path):
+    """With the run stopped, a worker writes --max-ahead samples with its net
+    and then waits (idle hook run) until the run publishes a newer net."""
+    import sys
+    import threading
+    cfg = tmp_path / "tiny.json"
+    cfg.write_text(json.dumps(TINY))
+    rd = tmp_path / "run"
+    run.main([str(rd), "--config", str(cfg), "--remote", "--max-flops", "1"])
+    saved = torch.load(rd / "play" / "net.pt", weights_only=False)
+    net = Net(NetConfig(**saved["cfg"]["net"]))
+    net.load_state_dict(saved["model"])
+    # The run "goes on" after a few seconds: a newer net appears.
+    later = threading.Timer(4.0, remote.publish_net, (str(rd), net, saved["cfg"], 2, 1e9))
+    later.start()
+    py = f'"{sys.executable}" -c'
+    worker.main([str(tmp_path / "work"), "--run", str(rd), "--name", "a", "--threads", "1", "--games", "4",
+                 "--shard-samples", "30", "--max-ahead", "30", "--check", "0.3", "--max-hours", str(9 / 3600),
+                 "--idle-cmd", f"{py} \"open(r'{tmp_path / 'idled'}', 'a').write('x')\""])
+    later.join()
+    metas = sorted((remote.load_worker_shard(str(rd / "incoming" / f))[1]
+                    for f in os.listdir(rd / "incoming")), key=lambda m: m["time"])
+    gens = [m["generation"] for m in metas]
+    # One shard with net 1 (then held: the cap is one shard), the rest with net 2.
+    assert gens[0] == 1 and gens.count(1) == 1 and 2 in gens
+    assert len((tmp_path / "idled").read_text()) >= 2  # at the hold and at the end

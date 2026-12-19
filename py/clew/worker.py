@@ -3,7 +3,7 @@
     python -m clew.worker WORK_DIR --run [HOST:]RUN_DIR [--name NAME]
         [--device cpu] [--threads 7] [--games 256] [--shard-samples 5000]
         [--check 60] [--pause-cmd CMD] [--pause-file PATH] [--stop-file PATH]
-        [--play-cmd CMD] [--idle-cmd CMD] [--max-hours H]
+        [--play-cmd CMD] [--idle-cmd CMD] [--max-ahead 40000] [--max-hours H]
 
 It plays the run's self-play with the net the run last published, and sends
 its records back in shards of ``--shard-samples`` (``clew.remote`` has the
@@ -18,7 +18,16 @@ with (the run's own games carry over between generations the same way), and
 asks whether to pause: while ``--pause-file`` exists, or while ``--pause-cmd``
 (run through the shell) exits with 0. A pause keeps the games in memory; one
 of more than ``--discard-after`` seconds (600) drops them instead, as their
-early turns would be from an old net. Stopping it loses only the games in
+early turns would be from an old net.
+
+It also holds, as for a pause, once it has written ``--max-ahead`` samples
+(40,000, about two generations; 0 for no limit) with the same net, until the
+run publishes a newer one. Without this a worker would play on while the run
+is stopped or frozen, and most of what it sent would be too old when the run
+went on (the run sets aside shards more than ``--max-lag`` generations
+behind). In normal running a worker writes far less than that between nets.
+
+Stopping it loses only the games in
 progress; it stops cleanly (sending what it has) once ``--stop-file`` exists.
 
 ``--play-cmd`` runs (through the shell) whenever it starts or resumes playing,
@@ -153,6 +162,7 @@ class Worker:
         self.graphs = None
         self.seq = 0
         self.sent = 0
+        self.ahead = 0  # samples written with the current net
 
     # --- the net -------------------------------------------------------
     def update_net(self):
@@ -183,6 +193,7 @@ class Worker:
         self.model.load_state_dict(saved["model"])
         self.model.eval()
         self.generation = int(saved["generation"])
+        self.ahead = 0
         log(f"net of generation {self.generation} ({saved['flops']:.3e} FLOP)")
         return True
 
@@ -227,6 +238,7 @@ class Worker:
         self.seq += 1
         name = f"{self.args.name}-{time.strftime('%Y%m%d-%H%M%S')}-{self.seq:05d}.npz"
         save_worker_shard(os.path.join(self.outbox, name), recs, meta)
+        self.ahead += meta["samples"]
         log(f"shard {name}: {meta['samples']} samples, {meta['games']} games, {meta['evals']} evals "
             f"in {meta['seconds']:.0f}s ({meta['evals'] / max(meta['seconds'], 1e-9):.0f}/s), "
             f"nets {self.gen_start}-{self.generation}")
@@ -288,7 +300,7 @@ class Worker:
             return f
 
         if paused(a):  # don't start into a pause (the first check is --check seconds away)
-            self.pause()
+            self.hold("pause", t_end)
             if stop_asked(a):
                 return
         hook(a.play_cmd, "play")
@@ -310,6 +322,8 @@ class Worker:
                 self.end_shard()
                 self.send_outbox()
                 self.begin_shard()
+                if self.too_far_ahead():
+                    last_check = 0.0  # hold now, not at the next check
             if time.time() - last_report > 300:
                 last_report = time.time()
                 st = self.stats()
@@ -321,10 +335,11 @@ class Worker:
                 # Nothing in flight from here on: a newer net loads into the
                 # same model, which mustn't change under an evaluation.
                 pending = done(pending.result())
-                if paused(a):
+                why = "pause" if paused(a) else "ahead" if self.too_far_ahead() else None
+                if why:
                     hook(a.idle_cmd, "idle")
-                    long = self.pause()
-                    if stop_asked(a):
+                    long = self.hold(why, t_end)
+                    if stop_asked(a) or (t_end is not None and time.time() >= t_end):
                         break
                     hook(a.play_cmd, "play")
                     if long:
@@ -353,15 +368,25 @@ class Worker:
         self.send_outbox()
         log(f"done: {self.sent} shards sent")
 
-    def pause(self):
-        """Wait while paused; True if the pause was long enough to drop the games."""
+    def too_far_ahead(self):
+        return bool(self.args.max_ahead) and self.ahead >= self.args.max_ahead
+
+    def hold(self, why, t_end=None):
+        """Wait while paused (``why`` "pause"), or until the run publishes a
+        newer net (``why`` "ahead"), or to a stop; True if the wait was long
+        enough to drop the games."""
         t0 = time.time()
-        log("paused")
-        while paused(self.args) and not stop_asked(self.args):
+        log("paused" if why == "pause" else f"holding: {self.ahead} samples written with net {self.generation}")
+        while not stop_asked(self.args) and (t_end is None or time.time() < t_end):
+            if why == "pause" and not paused(self.args):
+                break
+            if why == "ahead" and self.update_net():
+                break
             time.sleep(self.args.check)
         secs = time.time() - t0
         log(f"resumed after {secs:.0f}s")
-        self.update_net()
+        if why == "pause":
+            self.update_net()
         return secs > self.args.discard_after
 
 
@@ -381,6 +406,8 @@ def main(argv=None):
     ap.add_argument("--stop-file", help="stop cleanly once this file exists")
     ap.add_argument("--play-cmd", help="run when it starts or resumes playing")
     ap.add_argument("--idle-cmd", help="run when it pauses or stops")
+    ap.add_argument("--max-ahead", type=int, default=40000,
+                    help="hold after writing this many samples with one net, until a newer one (0: no limit)")
     ap.add_argument("--max-hours", type=float, default=0)
     args = ap.parse_args(argv)
     os.makedirs(args.work_dir, exist_ok=True)
