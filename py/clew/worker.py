@@ -289,7 +289,7 @@ class Worker:
 
         hook(a.play_cmd, "play")
         ready, pending, g = start_games()
-        last_check = time.time()
+        last_check = last_report = time.time()
         while (t_end is None or time.time() < t_end) and not stop_asked(a):
             sp = self.sps[g]
             if ready is not None:
@@ -306,6 +306,12 @@ class Worker:
                 self.end_shard()
                 self.send_outbox()
                 self.begin_shard()
+            if time.time() - last_report > 300:
+                last_report = time.time()
+                st = self.stats()
+                secs = time.time() - self.t0
+                log(f"  ... {self.n} samples, {st['games'] - self.start['games']} games, "
+                    f"{(st['evals'] - self.start['evals']) / max(secs, 1e-9):.0f} evals/s this shard")
             if time.time() - last_check > a.check:
                 last_check = time.time()
                 # Nothing in flight from here on: a newer net loads into the
