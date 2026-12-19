@@ -20,6 +20,16 @@ net among), ``state.pt`` (the latest net
 and optimizer, and the EMA of the weights if ``ema`` is on, to resume), and ``ledger.jsonl``: after each generation, the
 compute so far in nominal network FLOPs (self-play inference plus training,
 three times a forward pass per sample) with the losses and game stats.
+
+``--remote`` lets self-play workers on other machines (``clew.worker``) help:
+the run publishes the net it plays with in ``play/`` each generation and takes
+the workers' shards from ``incoming/`` (``clew.remote`` has the formats). Their
+records fill a generation's samples before its own self-play does, so its
+generations come sooner but keep their size and the recipe; a shard that
+arrives during a generation's self-play counts at once. Their evaluations
+count into ``selfplay_flops`` as the run's own do, and the ledger gives them
+apart under ``remote``. A shard whose net is more than ``--max-lag``
+generations old is set aside. Pass ``--remote`` again when resuming.
 """
 
 import argparse
@@ -36,6 +46,7 @@ from . import FEATURE_PLANES, NUM_ACTIONS, NUM_PLANES, NUM_PLANES_SINGLE, SelfPl
 PASS_INDEX = NUM_ACTIONS - 1
 from .data import FIELDS, Window, _concat, make_batch, save_shard, shard_files, source_samples
 from .model import GraphedInference, Net, NetConfig, count_flops
+from .remote import Incoming, publish_net, summarize
 from .train import LossWeights, ema_decay, ema_update, make_optimizer, train_step
 
 DEFAULTS = {
@@ -102,17 +113,28 @@ def log(msg):
     print(time.strftime("%H:%M:%S"), msg, flush=True)
 
 
-def generate(sps, model, device, want, graphs=None):
-    """Plays until `want` records have come out; returns them merged.
+def generate(sps, model, device, want, graphs=None, take=None, take_every=10.0):
+    """Plays until `want` records have come out; returns them merged (None
+    if there are none) and the workers' shards taken on the way.
 
     `sps` is two SelfPlay groups: while the GPU evaluates one group's batch
-    (CUDA runs asynchronously), the CPU advances the other's games."""
+    (CUDA runs asynchronously), the CPU advances the other's games.
+    `take(k)`, if given, returns up to about `k` records' worth of worker
+    shards as `(records, meta, path)`; it is asked at the start and every
+    `take_every` seconds, and its records count towards `want`."""
     parts, n = [], 0
+    taken = list(take(want)) if take else []
+    r = sum(len(x[0]["z"]) for x in taken)
     model.eval()
     inflight = [None, None]
-    t0 = last = time.time()
+    t0 = last = last_take = time.time()
     with torch.inference_mode():
-        while n < want:
+        while n + r < want:
+            if take and time.time() - last_take > take_every:
+                last_take = time.time()
+                got = take(want - n - r)
+                taken += got
+                r += sum(len(x[0]["z"]) for x in got)
             if time.time() - last > 300:
                 last = time.time()
                 st = combined_stats(sps)
@@ -133,7 +155,7 @@ def generate(sps, model, device, want, graphs=None):
         for g, sp in enumerate(sps):
             if inflight[g] is not None:
                 sp.submit(*fetch(inflight[g], graphs, g))
-    return _concat(parts)
+    return (_concat(parts) if parts else None), taken
 
 
 def launch(model, graphs, g, x, device):
@@ -241,6 +263,10 @@ def main(argv=None):
                     help="compute behind --init and --shards, counted into this run's FLOPs")
     ap.add_argument("--init-samples", type=int, default=0,
                     help="the --shards run's samples so far (default: its ledger, or counted)")
+    ap.add_argument("--remote", action="store_true",
+                    help="publish the net in RUN_DIR/play/ and take workers' shards from RUN_DIR/incoming/")
+    ap.add_argument("--max-lag", type=int, default=4,
+                    help="with --remote, set aside a worker shard whose net is more generations old than this")
     args = ap.parse_args(argv)
     if args.shards and not args.init:
         ap.error("--shards needs --init")
@@ -311,22 +337,39 @@ def main(argv=None):
     graphs = None
     if device == "cuda" and cfg.get("cuda_graphs", True):
         graphs = [GraphedInference(play, half, device) for _ in sps]
+    incoming = None
+    if args.remote:
+        incoming = Incoming(args.run_dir, cfg["net"], args.max_lag)
+        publish_net(args.run_dir, play, cfg, st["generation"],
+                    st.get("init_flops", 0.0) + st["selfplay_flops"] + st["train_flops"])
+        log(f"remote self-play on: net published in play/, worker shards from incoming/ (max lag {args.max_lag})")
     t_start = time.time()
     ledger = open(os.path.join(args.run_dir, "ledger.jsonl"), "a")
     while True:
         t0 = time.time()
         before = combined_stats(sps)
         evals0, games0 = before["evals"], before["games"]
-        recs = generate(sps, play, device, tc["shard_samples"], graphs)
+        take = None
+        if incoming is not None:
+            incoming.reset_counts()
+            take = lambda k: incoming.take(st["generation"], k)  # noqa: E731
+        local, taken = generate(sps, play, device, tc["shard_samples"], graphs, take)
         stats = combined_stats(sps)
+        recs = _concat(([local] if local is not None else []) + [t[0] for t in taken])
         n = len(recs["z"])
         pass_share = pass_after_one_step(recs)
         evals = stats["evals"] - evals0
-        st["evals"] += evals
-        st["selfplay_flops"] += evals * infer_flops
+        remote = summarize(taken, st["generation"], incoming.set_aside) if incoming is not None else None
+        remote_evals = remote["evals"] if remote else 0
+        st["evals"] += evals + remote_evals
+        st["selfplay_flops"] += (evals + remote_evals) * infer_flops
         st["samples"] += n
-        st["games"] += stats["games"] - games0
+        st["games"] += stats["games"] - games0 + (remote["games"] if remote else 0)
+        if remote:
+            for k in ("samples", "evals", "games"):
+                st[f"remote_{k}"] = st.get(f"remote_{k}", 0) + remote[k]
         save_shard(os.path.join(args.run_dir, "shards", f"{st['generation']:06d}.npz"), recs)
+        Incoming.done(taken)
         t1 = time.time()
         terms_avg, steps = {}, 0
         if st["samples"] >= tc["min_samples"]:
@@ -370,9 +413,17 @@ def main(argv=None):
             "check_wrong": stats["check_wrong"] - before["check_wrong"],
             "loss": terms_avg,
         }
+        if remote is not None:
+            # The fields above count this machine's self-play alone (games,
+            # results, turns, evals/s); "samples", "games" and the FLOPs
+            # include the workers'.
+            entry["remote"] = remote
         ledger.write(json.dumps(entry) + "\n")
         ledger.flush()
         lt = " ".join(f"{k}={v:.3f}" for k, v in terms_avg.items())
+        if remote is not None:
+            log(f"  workers: {remote['samples']} samples in {remote['shards']} shards {remote['workers']}, "
+                f"{remote['evals']} evals, net lag up to {remote['max_lag']}, set aside {remote['set_aside']}")
         log(f"gen {st['generation']}: {n} samples, {game_n} games ({entry['mean_turns']:.0f} turns, "
             f"results {entry['results']}), {entry['evals_per_s']:.0f} evals/s, "
             f"{total:.3e} FLOP, self-play {t1 - t0:.0f}s, train {steps} steps {t2 - t1:.0f}s; {lt}")
@@ -394,6 +445,8 @@ def main(argv=None):
             state["ema"] = ema.state_dict()
         torch.save(state, state_path + ".tmp")
         os.replace(state_path + ".tmp", state_path)
+        if incoming is not None:
+            publish_net(args.run_dir, play, cfg, st["generation"], total)
         if stop:
             break
 

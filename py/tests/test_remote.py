@@ -1,0 +1,124 @@
+"""Self-play on other machines: clew.run --remote publishes its net and takes
+workers' shards into its generations, counting their compute, and
+clew.worker plays with the published net and sends shards back."""
+
+import json
+import os
+
+import numpy as np
+import torch
+
+from clew import remote, run, worker
+from clew.data import FIELDS
+from clew.model import Net, NetConfig, count_flops
+
+from test_distill import TINY
+from test_pipeline import records
+
+
+def tiny_cfg():
+    cfg = run.merge(run.DEFAULTS, TINY)
+    cfg["net"]["in_planes"] = run.NUM_PLANES
+    return cfg
+
+
+def worker_shard(path, n_games=4, seed=5, **meta):
+    recs = records(n_games=n_games, seed=seed)
+    m = {k: 1 for k in remote.STATS}
+    m.update(evals=1000, games=n_games, results=[n_games, 0, 0, 0], name="w1", generation=3,
+             generation_start=2, net=tiny_cfg()["net"], samples=len(recs["z"]))
+    m.update(meta)
+    remote.save_worker_shard(str(path), recs, m)
+    return len(recs["z"])
+
+
+def test_incoming_takes_oldest_first_up_to_what_is_wanted_and_sets_aside_the_rest(tmp_path):
+    inc = remote.Incoming(str(tmp_path), tiny_cfg()["net"], max_lag=2)
+    d = tmp_path / "incoming"
+    a = worker_shard(d / "a.npz")
+    b = worker_shard(d / "b.npz", seed=6, name="w2")
+    worker_shard(d / "old.npz", generation=0)  # 3 behind generation 3 > max lag 2
+    wrong = dict(tiny_cfg()["net"], channels=16)
+    worker_shard(d / "wide.npz", net=wrong)
+    (d / "junk.npz").write_bytes(b"not a zip")
+    (d / ".c.npz.part").write_bytes(b"still arriving")
+    t = 1_000_000
+    for i, name in enumerate(["old", "wide", "junk", "a", "b"]):
+        os.utime(d / f"{name}.npz", (t + i, t + i))
+    got = inc.take(generation=3, want=1)  # one shard covers it; b waits
+    assert [os.path.basename(p) for _, _, p in got] == ["a.npz"]
+    assert inc.set_aside == {"bad": 2, "stale": 1}
+    assert sorted(os.listdir(d / "stale")) == ["old.npz"] and sorted(os.listdir(d / "bad")) == ["junk.npz", "wide.npz"]
+    s = remote.summarize(got, 3, inc.set_aside)
+    assert s["samples"] == a and s["evals"] == 1000 and s["workers"] == {"w1": a} and s["max_lag"] == 1
+    remote.Incoming.done(got)
+    assert sorted(os.listdir(d)) == [".c.npz.part", "b.npz", "bad", "stale"]
+    inc.reset_counts()
+    got = inc.take(generation=3, want=10 ** 6)
+    assert [m["name"] for _, m, _ in got] == ["w2"] and len(got[0][0]["z"]) == b
+    assert inc.set_aside == {"bad": 0, "stale": 0}
+
+
+def test_run_takes_a_worker_shard_into_its_generation_and_counts_its_compute(tmp_path):
+    cfg = tmp_path / "tiny.json"
+    cfg.write_text(json.dumps(TINY))
+    rd = tmp_path / "run"
+    (rd / "incoming").mkdir(parents=True)
+    n = worker_shard(rd / "incoming" / "w1-1.npz", generation=0, generation_start=0)
+    assert n >= TINY["train"]["shard_samples"]  # enough that the run plays nothing itself
+    run.main([str(rd), "--config", str(cfg), "--remote", "--max-flops", "1"])
+    assert os.listdir(rd / "incoming") == []
+    entry = json.loads((rd / "ledger.jsonl").read_text().splitlines()[0])
+    infer = count_flops(Net(NetConfig(**tiny_cfg()["net"])), aux=False)
+    r = entry["remote"]
+    assert r["samples"] == n and r["shards"] == 1 and r["workers"] == {"w1": n}
+    assert entry["samples"] == n and entry["games_this_gen"] == 1  # max(1, local games: none)
+    assert entry["selfplay_flops"] == 1000 * infer
+    with np.load(rd / "shards" / "000000.npz") as z:
+        assert len(z["z"]) == n and set(z.files) == set(FIELDS)
+    info = json.loads((rd / "play" / "net.json").read_text())
+    assert info["generation"] == 1 and info["flops"] == entry["flops"]
+    saved = torch.load(rd / "play" / "net.pt", weights_only=False)
+    assert saved["generation"] == 1 and saved["cfg"]["net"]["channels"] == 8
+    assert all(v.device.type == "cpu" for v in saved["model"].values())
+    st = torch.load(rd / "state.pt", weights_only=False)["st"]
+    assert st["remote_samples"] == n and st["remote_evals"] == 1000
+
+
+def test_worker_plays_the_published_net_and_its_shards_go_into_the_run(tmp_path):
+    cfg = tmp_path / "tiny.json"
+    cfg.write_text(json.dumps(TINY))
+    rd = tmp_path / "run"
+    run.main([str(rd), "--config", str(cfg), "--remote", "--max-flops", "1"])
+    wd = tmp_path / "work"
+    worker.main([str(wd), "--run", str(rd), "--name", "t", "--threads", "1", "--games", "4",
+                 "--shard-samples", "30", "--check", "1", "--max-hours", str(8 / 3600)])
+    sent = sorted(os.listdir(rd / "incoming"))
+    assert sent and all(f.startswith("t-") and f.endswith(".npz") for f in sent)
+    assert os.listdir(wd / "outbox") == []
+    metas = [remote.load_worker_shard(str(rd / "incoming" / f))[1] for f in sent]
+    assert all(m["generation"] == 1 and m["net"] == json.loads((rd / "config.json").read_text())["net"]
+               for m in metas)
+    assert all(m["samples"] >= 30 for m in metas[:-1]) and sum(m["evals"] for m in metas) > 0
+    run.main([str(rd), "--remote", "--max-flops", "1"])
+    entry = json.loads((rd / "ledger.jsonl").read_text().splitlines()[-1])
+    assert entry["remote"]["workers"]["t"] > 0 and entry["remote"]["set_aside"] == {"bad": 0, "stale": 0}
+
+
+def test_pause_file_holds_the_worker(tmp_path):
+    class A:
+        pause_file = str(tmp_path / "pause")
+        pause_cmd = None
+    assert not worker.paused(A)
+    (tmp_path / "pause").write_text("")
+    assert worker.paused(A)
+    A.pause_file, A.pause_cmd = None, "exit 0"
+    assert worker.paused(A)
+    A.pause_cmd = "exit 3"
+    assert not worker.paused(A)
+
+
+def test_run_specs_tell_a_host_from_a_windows_drive():
+    assert isinstance(worker.open_run("host:/home/x/run"), worker.SshRun)
+    assert isinstance(worker.open_run(r"D:\runs\r026"), worker.LocalRun)
+    assert isinstance(worker.open_run("/home/x/run"), worker.LocalRun)

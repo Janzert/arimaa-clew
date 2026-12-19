@@ -110,6 +110,8 @@ Then:
                                                         # a net trained on a run's records
     python -m clew.run RUN_DIR --config CONFIG.json --init OUT/state.pt \
         --shards RUN/shards --init-flops F              # a run grown from that net
+    python -m clew.run RUN_DIR --remote                 # a run that takes workers' self-play
+    python -m clew.worker WORK_DIR --run HOST:RUN_DIR   # self-play for it on another machine
     python -m clew.match NET_A NET_B --games 200        # nets against each other
     python -m clew.ladder RUN_DIR                       # a run's Elo against compute
     python -m clew.compare RUN_A RUN_B                  # two runs at equal compute
