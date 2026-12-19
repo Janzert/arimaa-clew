@@ -287,6 +287,10 @@ class Worker:
             f.set_result(value)
             return f
 
+        if paused(a):  # don't start into a pause (the first check is --check seconds away)
+            self.pause()
+            if stop_asked(a):
+                return
         hook(a.play_cmd, "play")
         ready, pending, g = start_games()
         last_check = last_report = time.time()

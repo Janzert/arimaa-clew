@@ -182,3 +182,19 @@ def test_a_shard_arriving_during_self_play_counts_once(tmp_path, monkeypatch):
     r = json.loads((rd / "ledger.jsonl").read_text().splitlines()[0])["remote"]
     assert r["shards"] == 1 and r["samples"] == n and r["evals"] == 1000
     assert not os.path.exists(rd / "incoming" / ".taken" / "0")
+
+
+def test_worker_waits_out_a_pause_before_starting(tmp_path):
+    import sys
+    cfg = tmp_path / "tiny.json"
+    cfg.write_text(json.dumps(TINY))
+    rd = tmp_path / "run"
+    run.main([str(rd), "--config", str(cfg), "--remote", "--max-flops", "1"])
+    stop = tmp_path / "stop"
+    py = f'"{sys.executable}" -c'
+    # Paused from the start; the pause command asks it to stop: it never plays.
+    worker.main([str(tmp_path / "work"), "--run", str(rd), "--name", "p", "--threads", "1", "--games", "4",
+                 "--check", "0.2", "--max-hours", "1", "--stop-file", str(stop),
+                 "--pause-cmd", f"{py} \"open(r'{stop}', 'w')\"",
+                 "--play-cmd", f"{py} \"open(r'{tmp_path / 'played'}', 'w')\""])
+    assert not (tmp_path / "played").exists() and not os.listdir(rd / "incoming")
