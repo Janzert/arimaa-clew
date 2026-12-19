@@ -122,3 +122,37 @@ def test_run_specs_tell_a_host_from_a_windows_drive():
     assert isinstance(worker.open_run("host:/home/x/run"), worker.SshRun)
     assert isinstance(worker.open_run(r"D:\runs\r026"), worker.LocalRun)
     assert isinstance(worker.open_run("/home/x/run"), worker.LocalRun)
+
+
+def test_worker_runs_its_hooks_and_stops_on_the_stop_file(tmp_path):
+    import sys
+    cfg = tmp_path / "tiny.json"
+    cfg.write_text(json.dumps(TINY))
+    rd = tmp_path / "run"
+    run.main([str(rd), "--config", str(cfg), "--remote", "--max-flops", "1"])
+    py = f'"{sys.executable}" -c'
+    mark = lambda name: f"{py} \"open(r'{tmp_path / name}', 'a').write('x')\""  # noqa: E731
+    stop = tmp_path / "stop"
+    # The play hook asks it to stop at once: it plays one batch, then stops
+    # cleanly with the idle hook, well before its hour is up.
+    t0 = __import__("time").time()
+    worker.main([str(tmp_path / "work"), "--run", str(rd), "--name", "h", "--threads", "1", "--games", "4",
+                 "--check", "1", "--max-hours", "1", "--stop-file", str(stop),
+                 "--play-cmd", f"{py} \"open(r'{stop}', 'w')\" && {mark('played')}",
+                 "--idle-cmd", mark("idled")])
+    assert __import__("time").time() - t0 < 60
+    assert (tmp_path / "played").read_text() == "x" and (tmp_path / "idled").read_text() == "x"
+
+
+def test_worker_on_a_gpu_plays_with_cuda_graphs(tmp_path):
+    import pytest
+    if not torch.cuda.is_available():
+        pytest.skip("no GPU")
+    cfg = tmp_path / "tiny.json"
+    cfg.write_text(json.dumps(TINY))
+    rd = tmp_path / "run"
+    run.main([str(rd), "--config", str(cfg), "--remote", "--max-flops", "1"])
+    worker.main([str(tmp_path / "work"), "--run", str(rd), "--name", "g", "--device", "cuda", "--games", "4",
+                 "--shard-samples", "30", "--check", "1", "--max-hours", str(6 / 3600)])
+    metas = [remote.load_worker_shard(str(rd / "incoming" / f))[1] for f in sorted(os.listdir(rd / "incoming"))]
+    assert metas and all(m["device"] == "cuda" for m in metas) and sum(m["samples"] for m in metas) > 0

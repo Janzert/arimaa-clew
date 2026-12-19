@@ -2,7 +2,8 @@
 
     python -m clew.worker WORK_DIR --run [HOST:]RUN_DIR [--name NAME]
         [--device cpu] [--threads 7] [--games 256] [--shard-samples 5000]
-        [--check 60] [--pause-cmd CMD] [--pause-file PATH] [--max-hours H]
+        [--check 60] [--pause-cmd CMD] [--pause-file PATH] [--stop-file PATH]
+        [--play-cmd CMD] [--idle-cmd CMD] [--max-hours H]
 
 It plays the run's self-play with the net the run last published, and sends
 its records back in shards of ``--shard-samples`` (``clew.remote`` has the
@@ -18,7 +19,15 @@ asks whether to pause: while ``--pause-file`` exists, or while ``--pause-cmd``
 (run through the shell) exits with 0. A pause keeps the games in memory; one
 of more than ``--discard-after`` seconds (600) drops them instead, as their
 early turns would be from an old net. Stopping it loses only the games in
-progress.
+progress; it stops cleanly (sending what it has) once ``--stop-file`` exists.
+
+``--play-cmd`` runs (through the shell) whenever it starts or resumes playing,
+and ``--idle-cmd`` whenever it pauses or stops, also on an error: for example
+to suspend and resume another program that shares the GPU. Killed outright,
+it can't run ``--idle-cmd``: stop it with the stop file.
+
+On a GPU (``--device cuda``) each half's batch runs as a CUDA graph, as in
+``clew.run``.
 
 The two halves of ``--games`` take turns: torch evaluates one half's batch
 (on ``--threads`` threads, on the CPU) on a thread of its own while the
@@ -39,7 +48,7 @@ import torch
 
 from . import SelfPlay
 from .data import _concat
-from .model import Net, NetConfig
+from .model import GraphedInference, Net, NetConfig
 from .remote import STATS, save_worker_shard
 
 
@@ -106,6 +115,16 @@ def open_run(spec):
     return LocalRun(spec)
 
 
+def stop_asked(args):
+    return bool(args.stop_file) and os.path.exists(args.stop_file)
+
+
+def hook(cmd, what):
+    if cmd:
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=120)
+        log(f"{what}: exit {r.returncode} {(r.stdout + r.stderr).strip()[-200:]}")
+
+
 def paused(args):
     if args.pause_file and os.path.exists(args.pause_file):
         return True
@@ -131,6 +150,7 @@ class Worker:
         self.net_cfg = None
         self.generation = -1
         self.sps = None
+        self.graphs = None
         self.seq = 0
         self.sent = 0
 
@@ -172,6 +192,10 @@ class Worker:
         half = max(1, self.args.games // 2)
         seed = random.SystemRandom().getrandbits(62)
         self.sps = [SelfPlay(games=half, seed=seed + g, **spc) for g in (0, 1)]
+        if self.device.startswith("cuda") and self.graphs is None:
+            # The graphs read the model's parameters in place, so loading a
+            # newer net into the same model updates them.
+            self.graphs = [GraphedInference(self.model, half, self.device) for _ in (0, 1)]
         log(f"{2 * half} games started (seed {seed})")
 
     # --- shards --------------------------------------------------------
@@ -221,15 +245,24 @@ class Worker:
             self.sent += 1
 
     # --- play ----------------------------------------------------------
-    def infer(self, x):
-        """A batch's evaluation, or None for an empty batch."""
+    def infer(self, x, g):
+        """Group ``g``'s batch's evaluation, or None for an empty batch."""
         if not len(x):
             return None
+        if self.graphs is not None:
+            self.graphs[g].launch(x)
+            return self.graphs[g].fetch()
         with torch.inference_mode():
             p, v = self.model(torch.from_numpy(x).to(self.device))
             return p.float().cpu().numpy(), torch.tanh(v).float().cpu().numpy()
 
     def main(self):
+        try:
+            self.play()
+        finally:
+            hook(self.args.idle_cmd, "idle")
+
+    def play(self):
         """Play, one group's batch evaluated on a thread while this thread
         runs the other group's search (``SelfPlay`` stays on the thread that
         made it): ``ready`` is group ``g``'s evaluation, done and waiting to
@@ -244,19 +277,20 @@ class Worker:
         def start_games():
             self.new_games()
             self.begin_shard()
-            first = pool.submit(self.infer, self.sps[0].fill_batch())
+            first = pool.submit(self.infer, self.sps[0].fill_batch(), 0)
             batch = self.sps[1].fill_batch()
             ready = first.result()
-            return ready, pool.submit(self.infer, batch), 0
+            return ready, pool.submit(self.infer, batch, 1), 0
 
         def done(value):
             f = concurrent.futures.Future()
             f.set_result(value)
             return f
 
+        hook(a.play_cmd, "play")
         ready, pending, g = start_games()
         last_check = time.time()
-        while t_end is None or time.time() < t_end:
+        while (t_end is None or time.time() < t_end) and not stop_asked(a):
             sp = self.sps[g]
             if ready is not None:
                 sp.submit(*ready)
@@ -266,7 +300,7 @@ class Worker:
                 self.n += len(r["z"])
             batch = sp.fill_batch()
             ready = pending.result()
-            pending = pool.submit(self.infer, batch)
+            pending = pool.submit(self.infer, batch, g)
             g = 1 - g
             if self.n >= a.shard_samples:
                 self.end_shard()
@@ -274,16 +308,21 @@ class Worker:
                 self.begin_shard()
             if time.time() - last_check > a.check:
                 last_check = time.time()
+                # Nothing in flight from here on: a newer net loads into the
+                # same model, which mustn't change under an evaluation.
+                pending = done(pending.result())
                 if paused(a):
-                    other = pending.result()  # nothing in flight while paused
-                    if self.pause():
-                        # Long enough that the games' early turns are from an
-                        # old net: keep the finished games' records, drop the rest.
+                    hook(a.idle_cmd, "idle")
+                    long = self.pause()
+                    if stop_asked(a):
+                        break
+                    hook(a.play_cmd, "play")
+                    if long:
+                        # The games' early turns are from an old net: keep the
+                        # finished games' records, drop the rest.
                         if self.n:
                             self.end_shard()
                         ready, pending, g = start_games()
-                    else:
-                        pending = done(other)
                 if self.update_net() == "reshaped":
                     raise SystemExit("the run's net changed shape: restart the worker")
                 self.send_outbox()
@@ -308,7 +347,7 @@ class Worker:
         """Wait while paused; True if the pause was long enough to drop the games."""
         t0 = time.time()
         log("paused")
-        while paused(self.args):
+        while paused(self.args) and not stop_asked(self.args):
             time.sleep(self.args.check)
         secs = time.time() - t0
         log(f"resumed after {secs:.0f}s")
@@ -329,6 +368,9 @@ def main(argv=None):
     ap.add_argument("--pause-cmd")
     ap.add_argument("--pause-file")
     ap.add_argument("--discard-after", type=float, default=600.0)
+    ap.add_argument("--stop-file", help="stop cleanly once this file exists")
+    ap.add_argument("--play-cmd", help="run when it starts or resumes playing")
+    ap.add_argument("--idle-cmd", help="run when it pauses or stops")
     ap.add_argument("--max-hours", type=float, default=0)
     args = ap.parse_args(argv)
     os.makedirs(args.work_dir, exist_ok=True)
