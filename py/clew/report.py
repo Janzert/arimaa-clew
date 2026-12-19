@@ -50,12 +50,33 @@ def gen_stats(e):
     return games, turns / max(games, 1), results, resigned
 
 
+# clew.run's collapse warning: pass is the top policy target one step into a
+# turn in more than this share of positions for this many generations running.
+PASS_LIMIT, PASS_RUN = 0.7, 3
+
+
+def pass_collapses(rows):
+    """Spans of at least ``PASS_RUN`` generations in a row whose
+    ``pass_after_one`` is over ``PASS_LIMIT``, as (first, last, lowest share)."""
+    out, span = [], []
+    for e in rows + [{}]:
+        if e.get("pass_after_one", 0.0) > PASS_LIMIT:
+            span.append(e)
+            continue
+        if len(span) >= PASS_RUN:
+            out.append((span[0]["generation"], span[-1]["generation"], min(x["pass_after_one"] for x in span)))
+        span = []
+    return out
+
+
 def ledger_report(run_dir, every):
     """One line a generation (every ``every``th, and the last): games,
     turns and results include the workers' (``clew.run --remote``); evals/s
-    is the run's own self-play; wk% is the share of samples from workers."""
+    is the run's own self-play; wk% is the share of samples from workers.
+    Below them, a warning for every span of generations, shown or not, where
+    self-play looks to be collapsing into passing (as clew.run warns)."""
     rows = read_jsonl(os.path.join(run_dir, "ledger.jsonl"))
-    print("gen      FLOP  samples  games turns  gl/el/im/cap/res  evals/s  wk%  policy  value   stv  future  pass1")
+    print("gen      FLOP  samples  games turns  gl/el/im/cap/res  evals/s  wk%  policy  value   stv  future")
     for i, e in enumerate(rows):
         if i % every and i != len(rows) - 1:
             continue
@@ -69,8 +90,10 @@ def ledger_report(run_dir, every):
         wk = (e.get("remote") or {}).get("samples", 0) / n if n > 0 else 0.0
         print(f"{e['generation']:4d} {e['flops']:9.3e} {e['samples']:8d} {games:6d} "
               f"{turns:5.0f}  {res:>16}  {e['evals_per_s']:7.0f} {wk:4.0%}  {loss.get('policy', 0):6.3f} "
-              f"{loss.get('value', 0):6.3f} {loss.get('stv', 0):5.3f} {loss.get('future', 0):7.3f}  "
-              f"{e.get('pass_after_one', float('nan')):5.2f}")
+              f"{loss.get('value', 0):6.3f} {loss.get('stv', 0):5.3f} {loss.get('future', 0):7.3f}")
+    for first, last, low in pass_collapses(rows):
+        print(f"WARNING: generations {first}-{last}: pass is the top target one step into a turn in "
+              f"{low:.0%}+ of positions: self-play may be collapsing (see docs/DESIGN.md)")
 
 
 def distill_info(d):

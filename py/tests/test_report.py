@@ -91,3 +91,17 @@ def test_ledger_counts_the_workers_games_with_the_runs_own(tmp_path, capsys):
     assert lines[0].split()[3:6] == ["10", "80", "4/0/0/0/6"] and "  0%" in lines[0]
     assert lines[1].split()[3:6] == ["5", "60", "2/1/0/0/2"] and "100%" in lines[1]
     assert lines[2].split()[3:6] == ["8", "75", "3/0/0/0/5"] and " 50%" in lines[2]
+
+
+def test_ledger_warns_of_a_pass_collapse_anywhere_in_the_run(tmp_path, capsys):
+    base = {"flops": 1e18, "evals_per_s": 1.0, "games_this_gen": 1, "mean_turns": 1, "results": [1, 0, 0, 0],
+            "resigned": 0, "loss": {}}
+    passes = [0.0, 0.8, 0.9, 0.75, 0.1, 0.8, 0.8, 0.0, 0.9, 0.95, 0.99]  # 2-4, and 9-11 (the end)
+    with open(tmp_path / "ledger.jsonl", "w") as f:
+        for g, p in enumerate(passes, 1):
+            f.write(json.dumps(dict(base, generation=g, samples=100 * g, pass_after_one=p)) + "\n")
+    report.ledger_report(str(tmp_path), 5)  # the lines shown skip most of them
+    out = capsys.readouterr().out
+    assert "pass1" not in out.splitlines()[0]
+    warn = [x for x in out.splitlines() if x.startswith("WARNING")]
+    assert len(warn) == 2 and "generations 2-4" in warn[0] and "75%+" in warn[0] and "generations 9-11" in warn[1]
