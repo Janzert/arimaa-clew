@@ -144,8 +144,8 @@ class Worker:
         os.makedirs(self.outbox, exist_ok=True)
         self.net_path = os.path.join(args.work_dir, "net.pt")
         self.device = args.device
-        if self.device == "cpu":
-            torch.set_num_threads(args.threads)
+        # On a GPU torch still does some work on the CPU: keep it to --threads too.
+        torch.set_num_threads(args.threads)
         self.model = None
         self.net_cfg = None
         self.generation = -1
@@ -361,7 +361,7 @@ def main(argv=None):
     ap.add_argument("--run", required=True, help="the run's directory, or HOST:RUN_DIR over ssh")
     ap.add_argument("--name", default=os.environ.get("COMPUTERNAME") or os.uname().nodename)
     ap.add_argument("--device", default="cpu")
-    ap.add_argument("--threads", type=int, default=7, help="torch threads on the CPU (one more runs the search)")
+    ap.add_argument("--threads", type=int, default=7, help="torch's threads (one more runs the search); 1 is enough on a GPU")
     ap.add_argument("--games", type=int, default=256)
     ap.add_argument("--shard-samples", type=int, default=5000)
     ap.add_argument("--check", type=float, default=60.0, help="seconds between looks for a net and for a pause")
