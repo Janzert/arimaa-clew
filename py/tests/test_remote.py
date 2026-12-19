@@ -51,9 +51,18 @@ def test_incoming_takes_oldest_first_up_to_what_is_wanted_and_sets_aside_the_res
     assert sorted(os.listdir(d / "stale")) == ["old.npz"] and sorted(os.listdir(d / "bad")) == ["junk.npz", "wide.npz"]
     s = remote.summarize(got, 3, inc.set_aside)
     assert s["samples"] == a and s["evals"] == 1000 and s["workers"] == {"w1": a} and s["max_lag"] == 1
+    assert inc.take(generation=3, want=1)[0][1]["name"] == "w2"  # a taken shard isn't taken again
     remote.Incoming.done(got)
-    assert sorted(os.listdir(d)) == [".c.npz.part", "b.npz", "bad", "stale"]
-    inc.reset_counts()
+    assert sorted(os.listdir(d)) == [".c.npz.part", ".taken", "bad", "stale"]
+    assert os.listdir(d / ".taken") == ["3"]  # b, taken just now
+    # A run that stops now and starts again gets b back (its generation's
+    # shard wasn't saved); a shard of a saved generation is deleted.
+    (tmp_path / "shards").mkdir()
+    (tmp_path / "shards" / "000002.npz").write_bytes(b"")
+    (d / ".taken" / "2").mkdir()
+    worker_shard(d / ".taken" / "2" / "saved.npz")
+    inc = remote.Incoming(str(tmp_path), tiny_cfg()["net"], max_lag=2)
+    assert not os.path.exists(d / ".taken")
     got = inc.take(generation=3, want=10 ** 6)
     assert [m["name"] for _, m, _ in got] == ["w2"] and len(got[0][0]["z"]) == b
     assert inc.set_aside == {"bad": 0, "stale": 0}
@@ -156,3 +165,20 @@ def test_worker_on_a_gpu_plays_with_cuda_graphs(tmp_path):
                  "--shard-samples", "30", "--check", "1", "--max-hours", str(6 / 3600)])
     metas = [remote.load_worker_shard(str(rd / "incoming" / f))[1] for f in sorted(os.listdir(rd / "incoming"))]
     assert metas and all(m["device"] == "cuda" for m in metas) and sum(m["samples"] for m in metas) > 0
+
+
+def test_a_shard_arriving_during_self_play_counts_once(tmp_path, monkeypatch):
+    """The run looks for shards every few seconds: a shard taken early must
+    not be taken again by the later looks of the same generation."""
+    cfg = tmp_path / "tiny.json"
+    big = dict(TINY, train=dict(TINY["train"], shard_samples=400, min_samples=400))
+    cfg.write_text(json.dumps(big))
+    rd = tmp_path / "run"
+    (rd / "incoming").mkdir(parents=True)
+    n = worker_shard(rd / "incoming" / "w1-1.npz", generation=0, generation_start=0)
+    real = run.generate
+    monkeypatch.setattr(run, "generate", lambda *a, **k: real(*a, **dict(k, take_every=0.0)))
+    run.main([str(rd), "--config", str(cfg), "--remote", "--max-flops", "1"])
+    r = json.loads((rd / "ledger.jsonl").read_text().splitlines()[0])["remote"]
+    assert r["shards"] == 1 and r["samples"] == n and r["evals"] == 1000
+    assert not os.path.exists(rd / "incoming" / ".taken" / "0")

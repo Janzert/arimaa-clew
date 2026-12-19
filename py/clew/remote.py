@@ -22,8 +22,10 @@ The run takes shards oldest first until a generation has its samples, leaving
 the rest for the next one. It sets aside, unread into training, a shard whose
 ``generation`` is more than ``max_lag`` behind its own (``incoming/stale/``),
 and one it can't read or that doesn't fit the run (``incoming/bad/``). A
-taken shard is deleted once the generation's own shard, which includes its
-records, is saved.
+taken shard moves at once to ``incoming/.taken/GENERATION/``, so it is taken
+only once, and is deleted once the generation's own shard, which includes its
+records, is saved. A run that starts again finds any shards left there: it
+deletes those whose generation's shard was saved, and puts the rest back.
 """
 
 import glob
@@ -73,10 +75,29 @@ class Incoming:
 
     def __init__(self, run_dir, net_cfg, max_lag):
         self.dir = os.path.join(run_dir, "incoming")
+        self.shard_dir = os.path.join(run_dir, "shards")
+        self.taken_dir = os.path.join(self.dir, ".taken")
         os.makedirs(self.dir, exist_ok=True)
         self.net_cfg = dict(net_cfg)
         self.max_lag = max_lag
         self.reset_counts()
+        self.recover()
+
+    def recover(self):
+        """Shards taken by a run that stopped before finishing with them:
+        delete those already in a saved generation shard, put the rest back."""
+        if not os.path.isdir(self.taken_dir):
+            return
+        for gen in os.listdir(self.taken_dir):
+            d = os.path.join(self.taken_dir, gen)
+            saved = gen.isdigit() and os.path.exists(os.path.join(self.shard_dir, f"{int(gen):06d}.npz"))
+            for name in os.listdir(d):
+                if saved:
+                    os.remove(os.path.join(d, name))
+                else:
+                    os.replace(os.path.join(d, name), os.path.join(self.dir, name))
+            os.rmdir(d)
+        os.rmdir(self.taken_dir)
 
     def reset_counts(self):
         """Start counting set-aside shards afresh (once a generation)."""
@@ -117,7 +138,11 @@ class Incoming:
                 self._aside(path, "stale")
                 self.set_aside["stale"] += 1
                 continue
-            out.append((recs, meta, path))
+            claimed = os.path.join(self.taken_dir, str(generation))
+            os.makedirs(claimed, exist_ok=True)
+            claimed = os.path.join(claimed, os.path.basename(path))
+            os.replace(path, claimed)
+            out.append((recs, meta, claimed))
             n += meta["samples"]
         return out
 
@@ -128,6 +153,12 @@ class Incoming:
             try:
                 os.remove(path)
             except FileNotFoundError:
+                pass
+        dirs = {os.path.dirname(p) for _, _, p in taken}
+        for d in sorted(dirs | {os.path.dirname(d) for d in dirs}, key=len, reverse=True):  # deepest first
+            try:
+                os.rmdir(d)
+            except OSError:
                 pass
 
 
