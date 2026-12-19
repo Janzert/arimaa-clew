@@ -1359,24 +1359,34 @@ mod tests {
 
     #[test]
     fn early_stop_ends_a_settled_turn_sooner() {
-        let timed = |early_stop: f64| {
+        // Judged by playouts, not seconds: the stop comes once the leader's
+        // margin passes a share of the playouts the time left allows, so where
+        // it comes as a share of the full search's playouts hardly depends on
+        // the machine's speed (a busy CI runner once took 1.31 s for the 0.25
+        // run, where a 1 s bound was set).
+        let run = |early_stop: f64| {
             let mut p = opened();
             p.early_stop = early_stop;
             let t0 = Instant::now();
             let r = p.search_turn(&mut SlowSure, u32::MAX, 2.0, 64, 8).unwrap();
-            (t0.elapsed().as_secs_f64(), r.notation)
+            (t0.elapsed().as_secs_f64(), r.playouts, r.notation)
         };
-        let (full, turn) = timed(0.0);
-        assert!(full > 1.9, "off, the search runs to its time: {full:.2} s");
+        let (secs, full, turn) = run(0.0);
+        assert!(secs > 1.9, "off, the search runs to its time: {secs:.2} s");
+        let (_, early, early_turn) = run(1.0);
+        let (_, sooner, sooner_turn) = run(0.25);
         // At 1 a lead can't pass the visits so far, so even a sure turn
-        // settles only a little over halfway through its time (this net's
-        // lines shuffle pieces back and forth, and a position repeated on
-        // the path is a new node, so playouts get slower as it goes).
-        let (early, early_turn) = timed(1.0);
-        assert!(early < 1.75, "a sure net's turn settles early: {early:.2} s");
+        // settles only a little over three quarters of the way (0.78 here;
+        // this net's lines shuffle pieces back and forth, and a position
+        // repeated on the path is a new node, so playouts slow as it goes).
+        let share = |n: u64| n as f64 / full as f64;
+        assert!(share(early) < 0.9, "a sure net's turn settles early: {early} of {full} playouts");
         assert_eq!(early_turn, turn);
-        let (sooner, sooner_turn) = timed(0.25);
-        assert!(sooner < 1.0 && sooner < early, "a smaller share stops sooner: {sooner:.2} s");
+        // 0.41 here.
+        assert!(
+            share(sooner) < 0.6 && sooner < early,
+            "a smaller share stops sooner: {sooner} playouts (1: {early}, off: {full})"
+        );
         // Below 1 the turn may change (this flat-valued net's turns are
         // all much alike), but it's a turn.
         opened().make_move(&sooner_turn).unwrap();
