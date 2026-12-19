@@ -32,17 +32,43 @@ def read_jsonl(path):
         return [json.loads(line) for line in f if line.strip()]
 
 
+def gen_stats(e):
+    """A ledger entry's games, mean turns, results by reason and resigned
+    games, counting the workers' shards (``remote``) with the run's own.
+    The run's own games are counted from its results: ``games_this_gen`` is
+    at least 1, even in a generation of worker shards alone."""
+    results = list(e.get("results", []))
+    resigned = e.get("resigned", 0)
+    games = sum(results) + resigned if results else e["games_this_gen"]
+    turns = e["mean_turns"] * games
+    r = e.get("remote")
+    if r:
+        results = [a + b for a, b in zip(results, r["results"])]
+        resigned += r["resigned"]
+        games += r["games"]
+        turns += r["turns"]
+    return games, turns / max(games, 1), results, resigned
+
+
 def ledger_report(run_dir, every):
+    """One line a generation (every ``every``th, and the last): games,
+    turns and results include the workers' (``clew.run --remote``); evals/s
+    is the run's own self-play; wk% is the share of samples from workers."""
     rows = read_jsonl(os.path.join(run_dir, "ledger.jsonl"))
-    print("gen      FLOP  samples  games turns  gl/el/im/cap/res  evals/s  policy  value   stv  future  pass1")
+    print("gen      FLOP  samples  games turns  gl/el/im/cap/res  evals/s  wk%  policy  value   stv  future  pass1")
     for i, e in enumerate(rows):
         if i % every and i != len(rows) - 1:
             continue
         loss = e.get("loss", {})
+        games, turns, results, resigned = gen_stats(e)
         # A resigned game counts only under resigned, not under its reason.
-        res = "/".join(str(x) for x in e.get("results", []) + [e.get("resigned", 0)])
-        print(f"{e['generation']:4d} {e['flops']:9.3e} {e['samples']:8d} {e['games_this_gen']:6d} "
-              f"{e['mean_turns']:5.0f}  {res:>16}  {e['evals_per_s']:7.0f}  {loss.get('policy', 0):6.3f} "
+        res = "/".join(str(x) for x in results + [resigned])
+        # The generation's records: its rise in the running total (unknown
+        # for a ledger's first entry, which may follow --init's).
+        n = e["samples"] - rows[i - 1]["samples"] if i else 0
+        wk = (e.get("remote") or {}).get("samples", 0) / n if n > 0 else 0.0
+        print(f"{e['generation']:4d} {e['flops']:9.3e} {e['samples']:8d} {games:6d} "
+              f"{turns:5.0f}  {res:>16}  {e['evals_per_s']:7.0f} {wk:4.0%}  {loss.get('policy', 0):6.3f} "
               f"{loss.get('value', 0):6.3f} {loss.get('stv', 0):5.3f} {loss.get('future', 0):7.3f}  "
               f"{e.get('pass_after_one', float('nan')):5.2f}")
 

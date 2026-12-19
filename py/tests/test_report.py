@@ -71,3 +71,23 @@ def test_several_skip_what_isnt_a_distill_dir(tmp_path, capsys):
     assert "b6c96, seed 1, 30 steps" in capsys.readouterr().out
     with pytest.raises(SystemExit):
         report.main([str(log), str(tmp_path / "missing")])
+
+
+def test_ledger_counts_the_workers_games_with_the_runs_own(tmp_path, capsys):
+    base = {"flops": 1e18, "evals_per_s": 100.0, "loss": {"policy": 1.0}, "pass_after_one": 0.0}
+    rows = [
+        dict(base, generation=1, samples=1000, games_this_gen=10, mean_turns=80, results=[4, 0, 0, 0], resigned=6),
+        # Worker shards alone: the run's own games are none (games_this_gen says 1).
+        dict(base, generation=2, samples=1500, games_this_gen=1, mean_turns=0, results=[0, 0, 0, 0], resigned=0,
+             remote={"samples": 500, "games": 5, "turns": 300, "results": [2, 1, 0, 0], "resigned": 2}),
+        # Half and half.
+        dict(base, generation=3, samples=2500, games_this_gen=4, mean_turns=100, results=[2, 0, 0, 0], resigned=2,
+             remote={"samples": 500, "games": 4, "turns": 200, "results": [1, 0, 0, 0], "resigned": 3}),
+    ]
+    with open(tmp_path / "ledger.jsonl", "w") as f:
+        f.write("".join(json.dumps(r) + "\n" for r in rows))
+    report.ledger_report(str(tmp_path), 1)
+    lines = capsys.readouterr().out.splitlines()[1:]
+    assert lines[0].split()[3:6] == ["10", "80", "4/0/0/0/6"] and "  0%" in lines[0]
+    assert lines[1].split()[3:6] == ["5", "60", "2/1/0/0/2"] and "100%" in lines[1]
+    assert lines[2].split()[3:6] == ["8", "75", "3/0/0/0/5"] and " 50%" in lines[2]
