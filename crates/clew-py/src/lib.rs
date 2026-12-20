@@ -277,8 +277,8 @@ impl SelfPlay {
 
     /// Counters: games finished, evaluations, decisions, results by reason
     /// (goal, elimination, immobilization, cap), turns played, games
-    /// resigned, and check games a side would have resigned (and of those,
-    /// the ones it didn't lose).
+    /// resigned, check games a side would have resigned (and of those, the
+    /// ones it didn't lose), and both of those by reason as `results`.
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("games", self.inner.games_finished)?;
@@ -289,6 +289,8 @@ impl SelfPlay {
         d.set_item("resigned", self.inner.resigned)?;
         d.set_item("check_resigns", self.inner.check_resigns)?;
         d.set_item("check_wrong", self.inner.check_wrong)?;
+        d.set_item("check_results", self.inner.check_results.to_vec())?;
+        d.set_item("check_wrong_results", self.inner.check_wrong_results.to_vec())?;
         Ok(d)
     }
 }

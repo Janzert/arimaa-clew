@@ -171,6 +171,10 @@ pub struct Stats {
     /// that side then didn't lose.
     pub check_resigns: u64,
     pub check_wrong: u64,
+    /// Those check games by how they ended (as `results`), and the wrong
+    /// ones alone: a win for the side that would have resigned, or the cap.
+    pub check_results: [u64; 4],
+    pub check_wrong_results: [u64; 4],
 }
 
 impl Slot {
@@ -408,8 +412,10 @@ impl Slot {
         }
         if let Some(side) = done.would_resign {
             self.stats.check_resigns += 1;
+            self.stats.check_results[outcome.reason as usize] += 1;
             if outcome.winner != Some(side.opponent()) {
                 self.stats.check_wrong += 1;
+                self.stats.check_wrong_results[outcome.reason as usize] += 1;
             }
         }
         self.stats.games += 1;
@@ -445,6 +451,8 @@ pub struct SelfPlay {
     pub resigned: u64,
     pub check_resigns: u64,
     pub check_wrong: u64,
+    pub check_results: [u64; 4],
+    pub check_wrong_results: [u64; 4],
 }
 
 impl SelfPlay {
@@ -467,6 +475,8 @@ impl SelfPlay {
             resigned: 0,
             check_resigns: 0,
             check_wrong: 0,
+            check_results: [0; 4],
+            check_wrong_results: [0; 4],
         }
     }
 
@@ -509,9 +519,13 @@ impl SelfPlay {
         self.check_resigns = self.slots.iter().map(|s| s.stats.check_resigns).sum();
         self.check_wrong = self.slots.iter().map(|s| s.stats.check_wrong).sum();
         self.results = [0; 4];
+        self.check_results = [0; 4];
+        self.check_wrong_results = [0; 4];
         for s in &self.slots {
             for r in 0..4 {
                 self.results[r] += s.stats.results[r];
+                self.check_results[r] += s.stats.check_results[r];
+                self.check_wrong_results[r] += s.stats.check_wrong_results[r];
             }
         }
         self.batch.len()

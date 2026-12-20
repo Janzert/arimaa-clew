@@ -46,7 +46,7 @@ from . import FEATURE_PLANES, NUM_ACTIONS, NUM_PLANES, NUM_PLANES_SINGLE, SelfPl
 PASS_INDEX = NUM_ACTIONS - 1
 from .data import FIELDS, Window, _concat, make_batch, save_shard, shard_files, source_samples
 from .model import GraphedInference, Net, NetConfig, count_flops
-from .remote import Incoming, publish_net, summarize
+from .remote import ARRAYS, Incoming, publish_net, summarize
 from .train import LossWeights, ema_decay, ema_update, make_optimizer, train_step
 
 DEFAULTS = {
@@ -184,13 +184,15 @@ def pass_after_one_step(recs):
 
 
 def combined_stats(sps):
-    out = {"games": 0, "evals": 0, "decisions": 0, "turns": 0, "results": [0, 0, 0, 0],
+    out = {"games": 0, "evals": 0, "decisions": 0, "turns": 0,
            "resigned": 0, "check_resigns": 0, "check_wrong": 0}
+    out.update({k: [0, 0, 0, 0] for k in ARRAYS})
     for sp in sps:
         st = sp.stats()
         for k in ("games", "evals", "decisions", "turns", "resigned", "check_resigns", "check_wrong"):
             out[k] += st[k]
-        out["results"] = [a + b for a, b in zip(out["results"], st["results"])]
+        for k in ARRAYS:
+            out[k] = [a + b for a, b in zip(out[k], st[k])]
     return out
 
 
@@ -411,6 +413,10 @@ def main(argv=None):
             "resigned": stats["resigned"] - before["resigned"],
             "check_resigns": stats["check_resigns"] - before["check_resigns"],
             "check_wrong": stats["check_wrong"] - before["check_wrong"],
+            # check_resigns and check_wrong by how the game ended (as results)
+            "check_results": [a - b for a, b in zip(stats["check_results"], before["check_results"])],
+            "check_wrong_results": [a - b for a, b in zip(stats["check_wrong_results"],
+                                                          before["check_wrong_results"])],
             "loss": terms_avg,
         }
         if remote is not None:

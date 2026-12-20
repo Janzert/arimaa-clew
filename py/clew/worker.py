@@ -58,7 +58,7 @@ import torch
 from . import SelfPlay
 from .data import _concat
 from .model import GraphedInference, Net, NetConfig
-from .remote import STATS, save_worker_shard
+from .remote import ARRAYS, STATS, save_worker_shard
 
 
 def log(msg):
@@ -212,12 +212,13 @@ class Worker:
     # --- shards --------------------------------------------------------
     def stats(self):
         out = {k: 0 for k in STATS}
-        out["results"] = [0, 0, 0, 0]
+        out.update({k: [0, 0, 0, 0] for k in ARRAYS})
         for sp in self.sps:
             st = sp.stats()
             for k in STATS:
                 out[k] += st[k]
-            out["results"] = [a + b for a, b in zip(out["results"], st["results"])]
+            for k in ARRAYS:
+                out[k] = [a + b for a, b in zip(out[k], st[k])]
         return out
 
     def begin_shard(self):
@@ -231,7 +232,8 @@ class Worker:
         recs = _concat(self.parts)
         now = self.stats()
         meta = {k: now[k] - self.start[k] for k in STATS}
-        meta["results"] = [a - b for a, b in zip(now["results"], self.start["results"])]
+        for k in ARRAYS:
+            meta[k] = [a - b for a, b in zip(now[k], self.start[k])]
         meta.update(name=self.args.name, generation=self.generation, generation_start=self.gen_start,
                     net=self.net_cfg, samples=int(len(recs["z"])), seconds=round(time.time() - self.t0, 1),
                     device=self.device, time=time.time())

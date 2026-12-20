@@ -40,6 +40,10 @@ import torch
 from .data import FIELDS
 
 STATS = ("games", "evals", "decisions", "turns", "resigned", "check_resigns", "check_wrong")
+# Counters by reason (goal, elimination, immobilization, cap). A shard must
+# have "results"; one from a worker older than the check counters lacks the
+# other two, and counts as zeros there.
+ARRAYS = ("results", "check_results", "check_wrong_results")
 
 
 def publish_net(run_dir, net, cfg, generation, flops):
@@ -165,13 +169,15 @@ class Incoming:
 def summarize(taken, generation, set_aside):
     """The ledger's account of a generation's worker shards."""
     out = {k: 0 for k in STATS}
-    out.update(samples=0, shards=len(taken), results=[0, 0, 0, 0], workers={}, set_aside=dict(set_aside or {}))
+    out.update(samples=0, shards=len(taken), workers={}, set_aside=dict(set_aside or {}))
+    out.update({k: [0, 0, 0, 0] for k in ARRAYS})
     lags = []
     for _, meta, _ in taken:
         for k in STATS:
             out[k] += int(meta[k])
         out["samples"] += int(meta["samples"])
-        out["results"] = [a + b for a, b in zip(out["results"], meta["results"])]
+        for k in ARRAYS:
+            out[k] = [a + b for a, b in zip(out[k], meta.get(k, [0, 0, 0, 0]))]
         out["workers"][meta["name"]] = out["workers"].get(meta["name"], 0) + int(meta["samples"])
         lags.append(generation - int(meta.get("generation_start", meta["generation"])))
     out["max_lag"] = max(lags) if lags else 0

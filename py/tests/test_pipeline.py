@@ -347,6 +347,11 @@ def test_resignation_ends_games_and_check_games_count_it(tmp_path):
     st = sp.stats()
     assert st["resigned"] == 0 and st["check_resigns"] == st["games"] >= 6
     assert 0 <= st["check_wrong"] <= st["check_resigns"]
+    # The same games by how they ended: every check game, and the wrong
+    # ones (the would-be resigner won, or the cap) among them.
+    assert st["check_results"] == st["results"]
+    assert sum(st["check_wrong_results"]) == st["check_wrong"]
+    assert all(0 <= w <= c for w, c in zip(st["check_wrong_results"], st["check_results"]))
 
 
 def test_whole_turn_self_play_records_every_decision_of_a_full_turn():

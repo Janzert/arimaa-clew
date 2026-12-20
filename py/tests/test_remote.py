@@ -51,6 +51,7 @@ def test_incoming_takes_oldest_first_up_to_what_is_wanted_and_sets_aside_the_res
     assert sorted(os.listdir(d / "stale")) == ["old.npz"] and sorted(os.listdir(d / "bad")) == ["junk.npz", "wide.npz"]
     s = remote.summarize(got, 3, inc.set_aside)
     assert s["samples"] == a and s["evals"] == 1000 and s["workers"] == {"w1": a} and s["max_lag"] == 1
+    assert s["check_results"] == [0, 0, 0, 0]  # a worker from before the check counters
     assert inc.take(generation=3, want=1)[0][1]["name"] == "w2"  # a taken shard isn't taken again
     remote.Incoming.done(got)
     assert sorted(os.listdir(d)) == [".c.npz.part", ".taken", "bad", "stale"]
@@ -66,6 +67,17 @@ def test_incoming_takes_oldest_first_up_to_what_is_wanted_and_sets_aside_the_res
     got = inc.take(generation=3, want=10 ** 6)
     assert [m["name"] for _, m, _ in got] == ["w2"] and len(got[0][0]["z"]) == b
     assert inc.set_aside == {"bad": 0, "stale": 0}
+
+
+def test_summarize_adds_the_check_counters_by_reason(tmp_path):
+    inc = remote.Incoming(str(tmp_path), tiny_cfg()["net"], max_lag=2)
+    d = tmp_path / "incoming"
+    worker_shard(d / "a.npz", check_results=[3, 1, 0, 1], check_wrong_results=[0, 0, 0, 1])
+    worker_shard(d / "b.npz", seed=6, check_results=[2, 0, 1, 0], check_wrong_results=[1, 0, 0, 0])
+    worker_shard(d / "old.npz", seed=7)  # no check counters: counts as zeros
+    s = remote.summarize(inc.take(generation=3, want=10 ** 6), 3, inc.set_aside)
+    assert s["shards"] == 3 and inc.set_aside == {"bad": 0, "stale": 0}
+    assert s["check_results"] == [5, 1, 1, 1] and s["check_wrong_results"] == [1, 0, 0, 1]
 
 
 def test_run_takes_a_worker_shard_into_its_generation_and_counts_its_compute(tmp_path):
@@ -109,9 +121,11 @@ def test_worker_plays_the_published_net_and_its_shards_go_into_the_run(tmp_path)
     assert all(m["generation"] == 1 and m["net"] == json.loads((rd / "config.json").read_text())["net"]
                for m in metas)
     assert all(m["samples"] >= 30 for m in metas[:-1]) and sum(m["evals"] for m in metas) > 0
+    assert all(len(m[k]) == 4 for m in metas for k in remote.ARRAYS)
     run.main([str(rd), "--remote", "--max-flops", "1"])
     entry = json.loads((rd / "ledger.jsonl").read_text().splitlines()[-1])
     assert entry["remote"]["workers"]["t"] > 0 and entry["remote"]["set_aside"] == {"bad": 0, "stale": 0}
+    assert all(len(e[k]) == 4 for e in (entry, entry["remote"]) for k in ("check_results", "check_wrong_results"))
 
 
 def test_pause_file_holds_the_worker(tmp_path):
