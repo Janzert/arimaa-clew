@@ -6,7 +6,9 @@
 //!     clew bench [--net NET.onnx] [--backend NAME] [--threads N] [--batches 1,8,32]
 //!     clew eval [--net NET.onnx] [--backend NAME] N
 //!
-//! Without `--net` it loads `clew.onnx` next to the executable, and
+//! Without `--net` it loads `clew.onnx` next to the executable (and a
+//! relative `--net` that isn't in the working directory is looked for
+//! there too), and
 //! `id version` names the net: Clew's version, the net's label in
 //! brackets (the export's `--label`, `clew_label`; else the checkpoint it
 //! came from, `clew_net`; else the file's stem) and the first 8 hex
@@ -206,11 +208,18 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn net_path(a: &Args) -> Result<PathBuf, String> {
-    if let Some(p) = &a.net {
-        return Ok(p.clone());
-    }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    Ok(exe.with_file_name("clew.onnx"))
+    Ok(find_net(a.net.as_deref(), &exe))
+}
+
+/// `--net` as given, or beside the executable when a relative path isn't in
+/// the working directory: the release's manifests name `nets/...`, which is
+/// found whichever directory a controller starts the engine in. Without
+/// `--net`, `clew.onnx` beside the executable.
+fn find_net(net: Option<&std::path::Path>, exe: &std::path::Path) -> PathBuf {
+    let Some(net) = net else { return exe.with_file_name("clew.onnx") };
+    let beside = exe.with_file_name("").join(net);
+    if !net.exists() && beside.exists() { beside } else { net.to_path_buf() }
 }
 
 fn load(a: &Args) -> Result<(Box<dyn Net>, PathBuf), String> {
@@ -1046,6 +1055,17 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relative_net_is_found_beside_the_executable() {
+        // The crate's directory is the tests' working directory.
+        let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("clew");
+        let find = |net: &str| find_net(Some(std::path::Path::new(net)), &exe);
+        assert_eq!(find("main.rs"), exe.with_file_name("main.rs"));
+        assert_eq!(find("Cargo.toml"), PathBuf::from("Cargo.toml"), "the working directory comes first");
+        assert_eq!(find("missing.onnx"), PathBuf::from("missing.onnx"), "named as given in the error");
+        assert_eq!(find_net(None, &exe), exe.with_file_name("clew.onnx"));
+    }
 
     #[test]
     fn the_version_names_the_net() {
