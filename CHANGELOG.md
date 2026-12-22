@@ -4,7 +4,7 @@ Notable changes to Clew's engine and its public nets, newest first.
 Releases are tagged with their date (`v2026.12.22`). The nets, their
 runs and their results are in [docs/NETS.md](docs/NETS.md).
 
-## Unreleased
+## 2026.12.22 (2026-12-22)
 
 The first release: the standalone AEI engine for Linux x86_64, Windows
 x86_64 and macOS aarch64, running on the CPU, with three nets and an

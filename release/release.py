@@ -252,7 +252,8 @@ def smoke(directory):
         # The net's own label, once: in the opening phase for the default,
         # again before `readyok` for one chosen.
         ids = [line for line in (hello if default else said) if line.startswith("id version ")]
-        assert len(ids) == 1 and f"[{net}]" in ids[0], f"{net}: {ids}"
+        named = f"id version {m['version']} [{net}] "
+        assert len(ids) == 1 and ids[0].startswith(named), f"{net}: {ids}"
         assert not (default and any(line.startswith("id ") for line in said)), f"{net}: {said}"
         play(e, net, ids[0])
     shutil.rmtree(unpacked, ignore_errors=True)

@@ -86,7 +86,10 @@ jobs:
             { echo "::error::MSVC $msvc is older than 14.44"; exit 1; }
 
       - name: Build the engine
-        run: cargo build --release --locked -p clew-engine
+        env:
+          # What `id version` starts with; the manifest's version too.
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v0.0.0-test' }}
+        run: CLEW_VERSION="${TAG#v}" cargo build --release --locked -p clew-engine
 
       - uses: actions/download-artifact@v8
         with:

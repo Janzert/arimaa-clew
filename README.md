@@ -84,7 +84,8 @@ Debian 13, Fedora 39), the Windows one Windows 10 version 1903 or later.
   Rust; `--backend` picks one when a build has both). Without `--net` it
   loads `clew.onnx` next to the executable.
 
-Both AEI engines name their net in `id version`: Clew's version, the
+Both AEI engines name their net in `id version`: Clew's version (the
+date, in a release such as 2026.12.22; `0.1.0` built from source), the
 net's label in brackets and the first 8 hex digits of its sha256 (as in
 [docs/NETS.md](docs/NETS.md)'s Files table), such as
 `0.1.0 [r025 9.1e17] 1f2e3d4c`, so a controller that files results or

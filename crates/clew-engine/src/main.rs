@@ -266,8 +266,15 @@ fn engine_version(path: &Path, bytes: &[u8]) -> String {
     let label = net_label(path, bytes);
     let digest = hmac_sha256::Hash::hash(bytes);
     let short: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
-    format!("{} [{label}] {short}", env!("CARGO_PKG_VERSION"))
+    format!("{VERSION} [{label}] {short}")
 }
+
+/// Clew's version: the release's date in the published builds
+/// (`2026.12.22`; release.yml sets `CLEW_VERSION`), else the crate's.
+const VERSION: &str = match option_env!("CLEW_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 /// What a net is called: the export's `clew_label`, else the checkpoint it
 /// came from (`clew_net`, without `.pt`), else the file's stem; one line,
@@ -1168,7 +1175,7 @@ mod tests {
     fn the_version_names_the_net() {
         let v = engine_version(Path::new("nets/net-000894-3.001e+17.onnx"), b"abc");
         // sha256("abc") starts ba7816bf.
-        assert_eq!(v, format!("{} [net-000894-3.001e+17] ba7816bf", env!("CARGO_PKG_VERSION")));
+        assert_eq!(v, format!("{VERSION} [net-000894-3.001e+17] ba7816bf"));
         let other = engine_version(Path::new("elsewhere/net-000894-3.001e+17.onnx"), b"abd");
         assert_ne!(v, other);
     }
