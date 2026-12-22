@@ -9,6 +9,11 @@
   "license": "MIT",
   "options": [
     {
+      "name": "net",
+      "type": "string",
+      "description": "The net to play with: the label of one beside the net loaded at the start (its --net), or a path. Changing it changes the engine's id version."
+    },
+    {
       "name": "visits",
       "type": "spin",
       "default": 0,

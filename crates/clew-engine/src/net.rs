@@ -154,6 +154,7 @@ mod tract {
 #[cfg(feature = "ort")]
 mod ort {
     use std::path::Path;
+    use std::sync::OnceLock;
 
     use clew_search::player::Evaluator;
     use ort::environment::Environment;
@@ -161,7 +162,6 @@ mod ort {
     use ort::value::TensorRef;
 
     pub struct OrtNet {
-        _env: Environment,
         session: Session,
         in_planes: usize,
         /// The export has the `turns_left` output.
@@ -172,10 +172,20 @@ mod ort {
         format!("onnxruntime: {e}")
     }
 
+    /// ONNX Runtime's environment. A process can have only one, so a net
+    /// loaded in place of another shares it.
+    fn environment() -> Result<&'static Environment, String> {
+        static ENV: OnceLock<Environment> = OnceLock::new();
+        if let Some(env) = ENV.get() {
+            return Ok(env);
+        }
+        let env = ort::init().with_name("clew").with_telemetry(false).build().map_err(err)?;
+        Ok(ENV.get_or_init(|| env))
+    }
+
     impl OrtNet {
         pub fn load(path: &Path, threads: usize) -> Result<OrtNet, String> {
-            let env = ort::init().with_name("clew").with_telemetry(false).build().map_err(err)?;
-            let mut builder = Session::builder(&env).map_err(err)?;
+            let mut builder = Session::builder(environment()?).map_err(err)?;
             if threads > 0 {
                 builder = builder.with_intra_threads(threads).map_err(err)?;
             }
@@ -188,7 +198,7 @@ mod ort {
                 .ok_or("onnxruntime: the net's input has no fixed number of planes")?
                 as usize;
             let turns = session.outputs().iter().any(|o| o.name() == "turns_left");
-            Ok(OrtNet { _env: env, session, in_planes, turns })
+            Ok(OrtNet { session, in_planes, turns })
         }
     }
 

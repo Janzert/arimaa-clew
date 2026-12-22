@@ -12,7 +12,10 @@
 //! `id version` names the net: Clew's version, the net's label in
 //! brackets (the export's `--label`, `clew_label`; else the checkpoint it
 //! came from, `clew_net`; else the file's stem) and the first 8 hex
-//! digits of its sha256 (`0.1.0 [r025 9.1e17] 1f2e3d4c`). The AEI
+//! digits of its sha256 (`0.1.0 [r025 9.1e17] 1f2e3d4c`). The `net` option
+//! (this engine only, not Python's) changes the net: a label among the nets
+//! beside the one loaded, or a path; `id version` is then sent again, before
+//! the next `readyok`. The other AEI
 //! options and time handling are those of Python's `clew.aei`: `visits`
 //! (playouts a turn, or a decision with `whole_turn` 0, at most: the time
 //! control still stops it sooner; 0, the default here, searches by time
@@ -112,7 +115,7 @@ mod net;
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::Instant;
@@ -216,36 +219,67 @@ fn net_path(a: &Args) -> Result<PathBuf, String> {
 /// the working directory: the release's manifests name `nets/...`, which is
 /// found whichever directory a controller starts the engine in. Without
 /// `--net`, `clew.onnx` beside the executable.
-fn find_net(net: Option<&std::path::Path>, exe: &std::path::Path) -> PathBuf {
+fn find_net(net: Option<&Path>, exe: &Path) -> PathBuf {
     let Some(net) = net else { return exe.with_file_name("clew.onnx") };
     let beside = exe.with_file_name("").join(net);
     if !net.exists() && beside.exists() { beside } else { net.to_path_buf() }
 }
 
+/// The net the `net` option's `value` names: the one in `dir` with that
+/// label (`net_label`), or else a path as `--net` takes it.
+fn choose_net(value: &str, dir: &Path, exe: &Path) -> Result<PathBuf, String> {
+    let mut labels = Vec::new();
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|entries| entries.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    files.retain(|p| p.extension().is_some_and(|e| e == "onnx"));
+    files.sort();
+    for path in files {
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let label = net_label(&path, &bytes);
+        if label.eq_ignore_ascii_case(value) {
+            return Ok(path);
+        }
+        labels.push(label);
+    }
+    let path = find_net(Some(Path::new(value)), exe);
+    if path.is_file() {
+        return std::path::absolute(&path).map_err(|e| e.to_string());
+    }
+    Err(format!("no net {value:?} (in {}: {})", dir.display(), labels.join(", ")))
+}
+
 fn load(a: &Args) -> Result<(Box<dyn Net>, PathBuf), String> {
     let path = net_path(a)?;
-    let net = net::load(&path, &a.backend, a.threads).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok((net, path))
+    Ok((load_net(&path, &a.backend, a.threads)?, path))
+}
+
+fn load_net(path: &Path, backend: &str, threads: usize) -> Result<Box<dyn Net>, String> {
+    net::load(path, backend, threads).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// `id version`: Clew's version, the net's label in brackets and the
 /// first 8 hex digits of its sha256 (as in docs/NETS.md's Files table), so
 /// analyses and results from different nets are told apart, even nets
-/// whose files share a name: `0.1.0 [r025 9.1e17] 1f2e3d4c`. The label is
-/// the export's `clew_label`, else the checkpoint it came from
-/// (`clew_net`, without `.pt`), else the file's stem; one line, without
-/// brackets.
-fn engine_version(path: &std::path::Path, bytes: &[u8]) -> String {
+/// whose files share a name: `0.1.0 [r025 9.1e17] 1f2e3d4c`.
+fn engine_version(path: &Path, bytes: &[u8]) -> String {
+    let label = net_label(path, bytes);
+    let digest = hmac_sha256::Hash::hash(bytes);
+    let short: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{} [{label}] {short}", env!("CARGO_PKG_VERSION"))
+}
+
+/// What a net is called: the export's `clew_label`, else the checkpoint it
+/// came from (`clew_net`, without `.pt`), else the file's stem; one line,
+/// without brackets.
+fn net_label(path: &Path, bytes: &[u8]) -> String {
     let meta = onnx_metadata(bytes);
     let get = |key: &str| meta.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
     let label = get("clew_label")
         .or_else(|| get("clew_net").map(|n| n.strip_suffix(".pt").map(str::to_string).unwrap_or(n)))
         .filter(|l| !l.trim().is_empty())
         .unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
-    let label = label.split_whitespace().collect::<Vec<_>>().join(" ").replace(['[', ']'], "");
-    let digest = hmac_sha256::Hash::hash(bytes);
-    let short: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
-    format!("{} [{label}] {short}", env!("CARGO_PKG_VERSION"))
+    label.split_whitespace().collect::<Vec<_>>().join(" ").replace(['[', ']'], "")
 }
 
 /// An ONNX file's metadata (`ModelProto.metadata_props`, field 14: entries
@@ -310,7 +344,11 @@ fn say(line: &str) {
 
 struct Aei {
     net: Box<dyn Net>,
-    net_name: String,
+    /// The loaded net's file, as an absolute path.
+    net_path: PathBuf,
+    /// How nets are loaded (`--backend`, `--threads`).
+    backend: String,
+    threads: usize,
     /// `id version`: Clew's version and the net's (`engine_version`).
     version: String,
     player: Player,
@@ -587,6 +625,27 @@ impl Aei {
         Ok(())
     }
 
+    fn say_net(&self) {
+        let file = self.net_path.file_name().unwrap_or_default().to_string_lossy();
+        say(&format!("log net {file} on {}", self.net.backend()));
+    }
+
+    /// Plays with the net at `path` from here on; on an error the net
+    /// stays as it was. The game goes on; the search tree, the old net's,
+    /// is dropped.
+    fn set_net(&mut self, path: PathBuf) -> Result<(), String> {
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let net = load_net(&path, &self.backend, self.threads)?;
+        let (single, features) = net::input_mode(net.in_planes())?;
+        self.player.set_single(single);
+        self.player.set_features(features);
+        self.version = engine_version(&path, &bytes);
+        self.net = net;
+        self.net_path = path;
+        self.last_value = [None; 2];
+        Ok(())
+    }
+
     /// Runs one command line, split into `cmd` and `args`.
     fn command(&mut self, line: &str, cmd: &str, args: &[&str]) -> Result<bool, String> {
         match cmd {
@@ -595,7 +654,7 @@ impl Aei {
                 say("id name Clew");
                 say("id author Brian Haskin Jr.");
                 say(&format!("id version {}", self.version));
-                say(&format!("log net {} on {}", self.net_name, self.net.backend()));
+                self.say_net();
                 say("aeiok");
             }
             "isready" => say("readyok"),
@@ -617,6 +676,20 @@ impl Aei {
                 let value = args.get(3).copied().unwrap_or("");
                 let int = || value.parse::<u32>().map_err(|_| format!("{name}: not a number: {value}"));
                 match name {
+                    "net" => {
+                        // A label may have spaces.
+                        let value = args.get(3..).unwrap_or_default().join(" ");
+                        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                        let dir = self.net_path.parent().unwrap_or(Path::new("")).to_path_buf();
+                        let path = choose_net(&value, &dir, &exe)?;
+                        if path != self.net_path {
+                            self.set_net(path)?;
+                            // Another engine now, in effect: say so before
+                            // the next `readyok` (AEI's "id").
+                            say(&format!("id version {}", self.version));
+                            self.say_net();
+                        }
+                    }
                     "visits" => self.visits = int()?,
                     "max_visits" => self.max_visits = int()?,
                     "setup_visits" => self.setup_visits = int()?,
@@ -941,12 +1014,13 @@ fn run_aei(a: &Args) -> Result<(), String> {
             }
         }
     });
-    let net_name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let version = engine_version(&path, &bytes);
     let mut aei = Aei {
         net,
-        net_name,
+        net_path: std::path::absolute(&path).map_err(|e| e.to_string())?,
+        backend: a.backend.clone(),
+        threads: a.threads,
         version,
         player,
         visits: a.visits,
@@ -1059,8 +1133,8 @@ mod tests {
     #[test]
     fn a_relative_net_is_found_beside_the_executable() {
         // The crate's directory is the tests' working directory.
-        let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("clew");
-        let find = |net: &str| find_net(Some(std::path::Path::new(net)), &exe);
+        let exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("clew");
+        let find = |net: &str| find_net(Some(Path::new(net)), &exe);
         assert_eq!(find("main.rs"), exe.with_file_name("main.rs"));
         assert_eq!(find("Cargo.toml"), PathBuf::from("Cargo.toml"), "the working directory comes first");
         assert_eq!(find("missing.onnx"), PathBuf::from("missing.onnx"), "named as given in the error");
@@ -1068,11 +1142,34 @@ mod tests {
     }
 
     #[test]
+    fn a_net_is_chosen_by_its_label_or_path() {
+        let dir = std::env::temp_dir().join(format!("clew-nets-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, meta: &[(&str, &str)]| {
+            std::fs::write(dir.join(name), model_with(meta)).unwrap();
+            dir.join(name)
+        };
+        let a = file("a.onnx", &[("clew_label", "r009 1e17")]);
+        let b = file("b.onnx", &[("clew_label", "r009 1.05e18")]);
+        let c = file("c.onnx", &[]);
+        let exe = dir.join("clew");
+        let choose = |value: &str| choose_net(value, &dir, &exe);
+        assert_eq!(choose("r009 1e17"), Ok(a));
+        assert_eq!(choose("R009 1.05E18"), Ok(b.clone()));
+        assert_eq!(choose("c"), Ok(c), "without a label, the file's stem");
+        assert_eq!(choose("b.onnx"), Ok(b), "a path beside the executable");
+        let e = choose("r001").unwrap_err();
+        assert!(e.contains("r009 1e17, r009 1.05e18, c"), "says what there is: {e}");
+        assert!(choose("").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn the_version_names_the_net() {
-        let v = engine_version(std::path::Path::new("nets/net-000894-3.001e+17.onnx"), b"abc");
+        let v = engine_version(Path::new("nets/net-000894-3.001e+17.onnx"), b"abc");
         // sha256("abc") starts ba7816bf.
         assert_eq!(v, format!("{} [net-000894-3.001e+17] ba7816bf", env!("CARGO_PKG_VERSION")));
-        let other = engine_version(std::path::Path::new("elsewhere/net-000894-3.001e+17.onnx"), b"abd");
+        let other = engine_version(Path::new("elsewhere/net-000894-3.001e+17.onnx"), b"abd");
         assert_ne!(v, other);
     }
 
@@ -1096,7 +1193,7 @@ mod tests {
 
     #[test]
     fn the_version_names_the_net_by_its_metadata() {
-        let path = std::path::Path::new("clew.onnx");
+        let path = Path::new("clew.onnx");
         let net = ("clew_net", "net-002832-9.103e+17.pt");
         let label = ("clew_label", "r025 9.1e17");
         let version = |m: &[u8]| engine_version(path, m).split(' ').skip(1).collect::<Vec<_>>().join(" ");
