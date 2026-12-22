@@ -66,13 +66,12 @@ full Sharp 99–1 at 2 s a move, +798 [+608, +∞] (100 games, 2026-11-19). How 
 
 The `.onnx` files were exported with clew's `clew.export` from the
 commit that added this file, with PyTorch 2.14.1 and ONNX opset 18;
-exporting again gives the same bytes. Downloads will be at
-`https://github.com/Janzert/arimaa-clew/releases/download/nets-v1/<file>`
-once the release is out.
+exporting again gives the same bytes. Each downloads from
+`https://github.com/Janzert/arimaa-clew/releases/download/nets-v1/<file>`.
 
 ## Publishing nets
 
-`nets-v1` is published by hand, before the first engine release, and
+A nets release such as `nets-v1` is published by hand, and
 never marked latest (the engine releases are, so controllers find their
 manifests through `releases/latest`):
 

@@ -97,7 +97,14 @@ jobs:
       - name: Package
         run: |
           exe=target/release/clew; [ "$RUNNER_OS" = Windows ] && exe=target/release/clew.exe
-          python release/release.py package ${{ matrix.platform }} "$exe" nets dist
+          dlls=()
+          if [ "$RUNNER_OS" = Windows ]; then
+            # The engine needs the Visual C++ runtime, which a clean Windows
+            # doesn't have, so the archive carries it.
+            vs=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationPath)
+            dlls=("$(ls -d "$(cygpath "$vs")"/VC/Redist/MSVC/14.*/x64/Microsoft.VC14*.CRT | sort -V | tail -1)")
+          fi
+          python release/release.py package ${{ matrix.platform }} "$exe" nets dist "${dlls[@]}"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -166,7 +173,7 @@ jobs:
         run: |
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --latest --title "Clew $TAG" \
-              --notes "Clew ${TAG#v}, with its public nets (docs/NETS.md). Install a net from a controller that reads engine manifests (clew-<net>.json), or unpack the archive for your platform and run clew/clew --net clew/nets/<net>.onnx."
+              --notes "Clew ${TAG#v}, with its public nets (docs/NETS.md). Install a net from a controller that reads engine manifests (clew-<net>.json), or unpack the archive for your platform and run clew/clew --net nets/<net>.onnx. What changed is in [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/CHANGELOG.md)."
           gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/*
 
       - name: Check the published files against the manifests

@@ -44,10 +44,13 @@ give its Engines dialog the manifest's URL, such as
 and Howdah downloads the archive for your platform, checks its digest
 and installs it. Elsewhere, unpack the archive and run
 
-    clew/clew --net clew/nets/net-000894-3.001e+17.onnx
+    clew/clew --net nets/net-000894-3.001e+17.onnx
 
-It runs on the CPU (ONNX Runtime) and needs no GPU or Python. The Linux
-build needs glibc 2.38 or later (Ubuntu 24.04, Debian 13, Fedora 39).
+(a relative `--net` that isn't in the working directory is looked for
+beside the executable). It runs on the CPU (ONNX Runtime) and needs no
+GPU or Python. The Linux build needs glibc 2.38 or later (Ubuntu 24.04,
+Debian 13, Fedora 39), the Windows one Windows 10 version 1903 or later.
+[CHANGELOG.md](CHANGELOG.md) says what each release changed.
 
 ## Layout
 

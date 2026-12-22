@@ -1,7 +1,7 @@
 """Release steps for Clew's engine archives (.github/workflows/release.yml).
 
     python release/release.py check-nets DIR
-    python release/release.py package PLATFORM ENGINE NETS_DIR OUT_DIR
+    python release/release.py package PLATFORM ENGINE NETS_DIR OUT_DIR [DLL_DIR]
     python release/release.py manifests DIST TAG REPO
     python release/release.py smoke DIR [MANIFEST]
 
@@ -9,13 +9,16 @@
 Files table, and any net that release/nets.json lists but DIR lacks, so a
 private net can't be shipped by mistake. `package` makes the archive for
 a platform: the engine, the nets release/nets.json lists (checked again)
-and the license, under `clew/`. `manifests` writes an engine manifest
+and the licenses (release/third-party/ has those of what's linked in),
+under `clew/`; for Windows also the Visual C++ runtime DLLs the engine
+imports, from DLL_DIR, since a clean Windows doesn't have them. `manifests` writes an engine manifest
 (AEI's ENGINE_MANIFEST.md) for each net in release/nets.json into DIST,
 from engine.json plus the release's version and the digests of the
 archives in DIST, so each net shows in a controller as its own engine.
 `smoke` unpacks the archive for this platform from DIR and plays a timed
 setup and a move with each manifest's arguments, as a controller would
-start it.
+start it: in the archive's directory (ENGINE_MANIFEST.md) and in the
+program's, which Howdah up to 0.12.0 uses.
 
 Only the standard library, so it runs on any runner's Python.
 """
@@ -88,7 +91,13 @@ def exe_name(platform):
     return "clew.exe" if platform.startswith("windows") else "clew"
 
 
-def package(platform, engine, nets_dir, out_dir):
+def runtime_dlls(engine):
+    """The Visual C++ runtime DLLs a Windows executable imports."""
+    names = re.findall(rb"(?:msvcp|vcruntime|concrt)140\w*\.dll", pathlib.Path(engine).read_bytes(), re.I)
+    return sorted({n.decode().lower() for n in names})
+
+
+def package(platform, engine, nets_dir, out_dir, dll_dir=None):
     if platform not in PLATFORMS:
         raise SystemExit(f"unknown platform {platform}")
     nets_dir = pathlib.Path(nets_dir)
@@ -96,6 +105,12 @@ def package(platform, engine, nets_dir, out_dir):
     top = staging / "clew"
     (top / "nets").mkdir(parents=True)
     shutil.copy2(engine, top / exe_name(platform))
+    if platform.startswith("windows"):
+        if dll_dir is None:
+            raise SystemExit("a Windows package needs DLL_DIR, the Visual C++ runtime's directory")
+        for dll in runtime_dlls(engine):
+            shutil.copy2(pathlib.Path(dll_dir) / dll, top / dll)
+            print(f"with {dll}")
     public = public_digests()
     for n in release_nets():
         src = nets_dir / n["net"]
@@ -103,6 +118,7 @@ def package(platform, engine, nets_dir, out_dir):
             raise SystemExit(f"refusing {n['net']}: its sha256 isn't in docs/NETS.md")
         shutil.copy2(src, top / "nets" / n["net"])
     shutil.copy2(ROOT / "LICENSE", top / "LICENSE")
+    shutil.copytree(ROOT / "release" / "third-party", top / "third-party")
     shutil.copy2(ROOT / "docs" / "NETS.md", top / "NETS.md")
     out_dir = pathlib.Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -154,8 +170,8 @@ def manifests(dist, tag, repo):
         m["version"] = version
         m["description"] = f"{base['description']} {n['description']}"
         m["update_url"] = f"https://github.com/{repo}/releases/latest/download/{manifest_name(n)}"
-        # The controller starts the engine in the archive's directory.
-        m["args"] = ["--net", f"clew/nets/{n['net']}"]
+        # The engine finds it beside itself, whatever directory it's started in.
+        m["args"] = ["--net", f"nets/{n['net']}"]
         m["downloads"] = downloads
         # The options last, as in engine.json.
         m["options"] = m.pop("options")
@@ -227,7 +243,13 @@ def smoke(directory, only=None):
         program = unpacked / d["program"]
         if kind != "zip":
             program.chmod(0o755)
-        e = Engine([str(program), *m.get("args", [])], unpacked)
+        argv = [str(program), *m.get("args", [])]
+        beside = Engine(argv, program.parent)
+        beside.send("aei")
+        beside.until("aeiok", 60)
+        beside.send("quit")
+        beside.p.wait(30)
+        e = Engine(argv, unpacked)
         e.send("aei")
         _, hello = e.until("aeiok", 60)
         e.send("isready")
@@ -262,7 +284,7 @@ def main(argv):
     cmd, args = argv[0], argv[1:]
     if cmd == "check-nets" and len(args) == 1:
         check_nets(*args)
-    elif cmd == "package" and len(args) == 4:
+    elif cmd == "package" and len(args) in (4, 5):
         package(*args)
     elif cmd == "manifests" and len(args) == 3:
         manifests(*args)
