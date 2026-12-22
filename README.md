@@ -14,11 +14,11 @@ his way back out of the labyrinth.
 
 ## Status
 
-The training loop, the search and a standalone engine all work, and two
-nets are public ([docs/NETS.md](docs/NETS.md)). The stronger, run r009's
-net at 3e17 training FLOPs, beat full bot_Sharp 99–1 at 2 s a move with
-Clew on one CPU thread; r001's at 1e17 was about even with it at 2 s a
-move with Clew on a GPU. Runs and
+The training loop, the search and a standalone engine all work, and three
+nets are public ([docs/NETS.md](docs/NETS.md)). The strongest, run r009's
+net at 1.05e18 training FLOPs, rates about 830 Elo above full bot_Sharp
+in a round robin at 2 s a move with Clew at 3,200 playouts; r001's at
+1e17 was about even with Sharp at 2 s a move with Clew on a GPU. Runs and
 experiments toward stronger nets for less compute go on.
 
 - [docs/DESIGN.md](docs/DESIGN.md): the design, the compute accounting
@@ -35,16 +35,17 @@ experiments toward stronger nets for less compute go on.
 
 Clew is an [AEI](https://github.com/Janzert/AEI) engine, so it plays in
 any controller that speaks AEI. Each release has an archive for Linux
-x86_64, Windows x86_64 and macOS aarch64, and an engine manifest for
-each public net. To add a net to [Howdah](https://github.com/Janzert/howdah),
-give its Engines dialog the manifest's URL, such as
+x86_64, Windows x86_64 and macOS aarch64 with every public net, and an
+engine manifest. To add it to [Howdah](https://github.com/Janzert/howdah),
+give its Engines dialog the manifest's URL,
 
-    https://github.com/Janzert/arimaa-clew/releases/latest/download/clew-r009-3e17.json
+    https://github.com/Janzert/arimaa-clew/releases/latest/download/engine.json
 
 and Howdah downloads the archive for your platform, checks its digest
-and installs it. Elsewhere, unpack the archive and run
+and installs it. The engine's `net` option picks the net. Elsewhere,
+unpack the archive and run
 
-    clew/clew --net nets/net-000894-3.001e+17.onnx
+    clew/clew --net nets/net-003207-1.050e+18.onnx
 
 (a relative `--net` that isn't in the working directory is looked for
 beside the executable). It runs on the CPU (ONNX Runtime) and needs no
@@ -91,6 +92,10 @@ analysis by engine name and version keeps each net's apart. The label
 is what `python -m clew.export --label` stored in the ONNX file
 (`clew_label`), else the checkpoint it was exported from, else the
 file's stem (always the stem for Python's engine, which loads `.pt`).
+The standalone engine's `net` option changes the net, by its label (of
+those beside the net it started with) or a path, even between a game's
+moves. It then sends `id version` again before the next `readyok`, as
+AEI has an engine do when an option changes which engine it is.
 
 ## Network input (strict zero)
 
@@ -147,7 +152,7 @@ minute; controllers send it) or the `setup_minimum` option, if that's
 more, for controllers that don't. Time management has a few more
 options (`reserve_share`, `reserve_floor`, `early_stop`, `time_factor`,
 `decided_share`); `engine.json` lists every option with a description,
-and the release manifests carry them. A pace (`pace_move`,
+and the release manifest carries them. A pace (`pace_move`,
 `pace_reserve`, `pace_percent`, `pace_max`, `pace_turntime`, in
 seconds) plays a game as if at a faster time control than its own: each
 side keeps a reserve of its own under the pace, from the time its turns
@@ -168,10 +173,9 @@ Pushing a tag like `v2026.11.20` runs `.github/workflows/release.yml`:
 it builds the engine for Linux x86_64 (glibc 2.38 or later: Ubuntu 24.04,
 Debian 13, Fedora 39), Windows x86_64 and macOS aarch64,
 packages each with the nets `release/nets.json` lists, smoke tests every
-archive as a controller would start it, and publishes the archives with
-one engine manifest per net (`clew-r009-3e17.json` and so on; AEI's
-`ENGINE_MANIFEST.md`), so each net is its own engine in a controller
-such as Howdah. The nets come from the `nets-v1` release, and only those
+archive with each net as a controller would start it, and publishes the
+archives with an engine manifest (`engine.json`; AEI's
+`ENGINE_MANIFEST.md`) whose `net` option lists the nets. The nets come from the `nets-v1` release, and only those
 in [docs/NETS.md](docs/NETS.md) are accepted. `release/release.py` does
 the steps, and runs locally too (its docstring has the commands). Run by
 hand, the workflow does everything but publish.

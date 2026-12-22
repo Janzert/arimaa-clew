@@ -7,13 +7,14 @@ runs and their results are in [docs/NETS.md](docs/NETS.md).
 ## Unreleased
 
 The first release: the standalone AEI engine for Linux x86_64, Windows
-x86_64 and macOS aarch64, running on the CPU, with two nets, each with
-its own engine manifest so it installs as its own engine in a controller
-such as [Howdah](https://github.com/Janzert/howdah).
+x86_64 and macOS aarch64, running on the CPU, with three nets and an
+engine manifest to install it from in a controller such as
+[Howdah](https://github.com/Janzert/howdah).
 
-- **Nets:** Clew r009 3e17, the stronger, beat full bot_Sharp 99–1 at
-  2 s a move on one CPU thread; Clew r001 1e17 was about even with it at
-  2 s a move on a GPU.
+- **Nets:** the `net` option picks one: r009 1.05e18, the default and
+  by far the strongest, r009 1e17 or r001 1e17. The engine then sends its
+  `id version`, which names the net, again, so a controller can keep each
+  net's results and analysis apart.
 - **Play:** by the time control or a set number of playouts (`visits`),
   searching the whole turn, and the whole setup, from one root. Setups
   are sampled so games differ (`setup_temp`), and won games are finished

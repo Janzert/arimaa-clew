@@ -1,14 +1,17 @@
 [
   {
-    "key": "r009-3e17",
-    "name": "Clew r009 3e17",
-    "net": "net-000894-3.001e+17.onnx",
-    "description": "Run r009's net at 3e17 training FLOPs. Beat full bot_Sharp 99-1 at 2 s a move on one CPU thread."
+    "name": "r009 1.05e18",
+    "net": "net-003207-1.050e+18.onnx",
+    "description": "r009 1.05e18 is the strongest."
   },
   {
-    "key": "r001-1e17",
-    "name": "Clew r001 1e17",
+    "name": "r009 1e17",
+    "net": "net-000287-1.001e+17.onnx",
+    "description": "r009 1e17 is the same run's net after a tenth of the training."
+  },
+  {
+    "name": "r001 1e17",
     "net": "net-000296-1.002e+17.onnx",
-    "description": "Run r001's net at 1e17 training FLOPs, about even with full bot_Sharp at 2 s a move on a GPU."
+    "description": "r001 1e17 is from the first run, the weakest."
   }
 ]

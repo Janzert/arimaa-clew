@@ -2,23 +2,22 @@ name: Release
 
 # A tag like v2026.11.20 builds the engine for each platform, packages it
 # with the public nets it runs, and publishes a GitHub release with the
-# archives and an engine manifest (AEI's ENGINE_MANIFEST.md) for each net,
-# such as clew-r009-3e17.json, so each net shows in a controller as its
-# own engine. Controllers find the newest release through
-# releases/latest/download/<manifest>.
+# archives and an engine manifest, engine.json (AEI's ENGINE_MANIFEST.md),
+# whose `net` option lists the nets. Controllers find the newest release
+# through releases/latest/download/engine.json.
 #
 # The nets come from the nets-v1 release (published by hand, not marked
 # latest; docs/NETS.md), never from the repo, and release/release.py
 # refuses any whose sha256 isn't in docs/NETS.md's Files table. Which nets
-# ship, and their manifests' names, are in release/nets.json; the rest of
-# each manifest is engine.json.
+# ship, and what they're called, is in release/nets.json (the first is the
+# default); the rest of the manifest is the repo's engine.json.
 #
 # Versions are the release date, vYEAR.MONTH.DAY without zero padding, as
 # Sharp's and OpFor's are. A second release on the same day adds a fourth
 # number: v2026.11.20.1.
 #
 # Run by hand (workflow_dispatch), it builds, packages, smoke tests and
-# writes the manifests as artifacts, without publishing anything.
+# writes the manifest as artifacts, without publishing anything.
 
 on:
   push:
@@ -122,7 +121,7 @@ jobs:
           pattern: package-*
           merge-multiple: true
           path: dist
-      - name: Write the engine manifests
+      - name: Write the engine manifest
         env:
           TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v0.0.0-test' }}
         run: |
@@ -134,8 +133,8 @@ jobs:
           path: dist/
 
   # Each platform's archive, unpacked and started as a controller would
-  # from each manifest: the AEI handshake, a setup and a move at 2 s a
-  # move, each within its time.
+  # with each net: the AEI handshake, choosing the net, a setup and a move
+  # at 2 s a move, each within its time.
   smoke:
     needs: manifests
     strategy:
@@ -173,10 +172,10 @@ jobs:
         run: |
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --latest --title "Clew $TAG" \
-              --notes "Clew ${TAG#v}, with its public nets (docs/NETS.md). Install a net from a controller that reads engine manifests (clew-<net>.json), or unpack the archive for your platform and run clew/clew --net nets/<net>.onnx. What changed is in [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/CHANGELOG.md)."
+              --notes "Clew ${TAG#v}, with its public nets (docs/NETS.md). Install it from a controller that reads engine manifests (engine.json), or unpack the archive for your platform and run clew/clew --net nets/<net>.onnx. What changed is in [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/CHANGELOG.md)."
           gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/*
 
-      - name: Check the published files against the manifests
+      - name: Check the published files against the manifest
         env:
           REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
@@ -185,11 +184,9 @@ jobs:
           import hashlib, json, os, urllib.request
 
           base = f"https://github.com/{os.environ['REPO']}/releases/download/{os.environ['TAG']}"
-          nets = json.load(open("release/nets.json"))
-          for n in nets:
-              manifest = json.load(urllib.request.urlopen(f"{base}/clew-{n['key']}.json"))
-              for platform, d in manifest["downloads"].items():
-                  digest = hashlib.sha256(urllib.request.urlopen(d["url"]).read()).hexdigest()
-                  assert digest == d["sha256"], f"{n['key']} {platform}: {digest} != {d['sha256']}"
-                  print(f"{n['key']} {platform}: ok")
+          manifest = json.load(urllib.request.urlopen(f"{base}/engine.json"))
+          for platform, d in manifest["downloads"].items():
+              digest = hashlib.sha256(urllib.request.urlopen(d["url"]).read()).hexdigest()
+              assert digest == d["sha256"], f"{platform}: {digest} != {d['sha256']}"
+              print(f"{platform}: ok")
           PY

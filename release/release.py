@@ -3,7 +3,7 @@
     python release/release.py check-nets DIR
     python release/release.py package PLATFORM ENGINE NETS_DIR OUT_DIR [DLL_DIR]
     python release/release.py manifests DIST TAG REPO
-    python release/release.py smoke DIR [MANIFEST]
+    python release/release.py smoke DIR
 
 `check-nets` refuses any net in DIR whose sha256 isn't in docs/NETS.md's
 Files table, and any net that release/nets.json lists but DIR lacks, so a
@@ -11,12 +11,12 @@ private net can't be shipped by mistake. `package` makes the archive for
 a platform: the engine, the nets release/nets.json lists (checked again)
 and the licenses (release/third-party/ has those of what's linked in),
 under `clew/`; for Windows also the Visual C++ runtime DLLs the engine
-imports, from DLL_DIR, since a clean Windows doesn't have them. `manifests` writes an engine manifest
-(AEI's ENGINE_MANIFEST.md) for each net in release/nets.json into DIST,
-from engine.json plus the release's version and the digests of the
-archives in DIST, so each net shows in a controller as its own engine.
-`smoke` unpacks the archive for this platform from DIR and plays a timed
-setup and a move with each manifest's arguments, as a controller would
+imports, from DLL_DIR, since a clean Windows doesn't have them. `manifests` writes the engine manifest
+(AEI's ENGINE_MANIFEST.md), engine.json, into DIST, from the repo's
+engine.json plus the release's version and the digests of the archives in
+DIST; its `net` option offers the nets in release/nets.json, the first by
+default. `smoke` unpacks the archive for this platform from DIR and plays
+a timed setup and a move with each of those nets, as a controller would
 start it: in the archive's directory (ENGINE_MANIFEST.md) and in the
 program's, which Howdah up to 0.12.0 uses.
 
@@ -143,43 +143,39 @@ def package(platform, engine, nets_dir, out_dir, dll_dir=None):
     return out
 
 
-def manifest_name(net):
-    return f"clew-{net['key']}.json"
+MANIFEST = "engine.json"
 
 
 def manifests(dist, tag, repo):
     dist = pathlib.Path(dist)
-    version = tag.removeprefix("v")
-    base = json.loads((ROOT / "engine.json").read_text())
-    downloads = {}
+    m = json.loads((ROOT / "engine.json").read_text())
+    m["version"] = tag.removeprefix("v")
+    m["update_url"] = f"https://github.com/{repo}/releases/latest/download/{MANIFEST}"
+    nets = release_nets()
+    # The engine finds it beside itself, whatever directory it's started in.
+    m["args"] = ["--net", f"nets/{nets[0]['net']}"]
+    m["downloads"] = {}
     for platform, kind in PLATFORMS.items():
         f = dist / f"clew-{platform}.{kind}"
         if not f.is_file():
             raise SystemExit(f"{f}: missing")
-        downloads[platform] = {
+        m["downloads"][platform] = {
             "url": f"https://github.com/{repo}/releases/download/{tag}/{f.name}",
             "sha256": sha256(f),
             "archive": kind,
             "program": f"clew/{exe_name(platform)}",
         }
-    written = []
-    for n in release_nets():
-        m = dict(base)
-        m["id"] = f"{base['id']}/{n['key']}"
-        m["name"] = n["name"]
-        m["version"] = version
-        m["description"] = f"{base['description']} {n['description']}"
-        m["update_url"] = f"https://github.com/{repo}/releases/latest/download/{manifest_name(n)}"
-        # The engine finds it beside itself, whatever directory it's started in.
-        m["args"] = ["--net", f"nets/{n['net']}"]
-        m["downloads"] = downloads
-        # The options last, as in engine.json.
-        m["options"] = m.pop("options")
-        out = dist / manifest_name(n)
-        out.write_text(json.dumps(m, indent=2) + "\n")
-        written.append(out)
-        print(out)
-    return written
+    # A list of the nets in the archives, for the option any path will do for.
+    [net] = [o for o in m["options"] if o["name"] == "net"]
+    net["type"] = "combo"
+    net["default"] = nets[0]["name"]
+    net["choices"] = [n["name"] for n in nets]
+    net["description"] = " ".join(["The net to play with.", *(n["description"] for n in nets)])
+    # The options last, as in engine.json.
+    m["options"] = m.pop("options")
+    out = dist / MANIFEST
+    out.write_text(json.dumps(m, indent=2) + "\n")
+    print(out)
 
 
 def this_platform():
@@ -223,7 +219,7 @@ class Engine:
                 return line, seen
 
 
-def smoke(directory, only=None):
+def smoke(directory):
     directory = pathlib.Path(directory)
     platform = this_platform()
     kind = PLATFORMS[platform]
@@ -235,47 +231,55 @@ def smoke(directory, only=None):
     else:
         with tarfile.open(archive) as t:
             t.extractall(unpacked, filter="data")
-    names = [only] if only else [manifest_name(n) for n in release_nets()]
-    for name in names:
-        m = json.loads((directory / name).read_text())
-        d = m["downloads"][platform]
-        assert d["sha256"] == sha256(archive), f"{name}: the archive's digest differs"
-        program = unpacked / d["program"]
-        if kind != "zip":
-            program.chmod(0o755)
-        argv = [str(program), *m.get("args", [])]
-        beside = Engine(argv, program.parent)
-        beside.send("aei")
-        beside.until("aeiok", 60)
-        beside.send("quit")
-        beside.p.wait(30)
-        e = Engine(argv, unpacked)
+    m = json.loads((directory / MANIFEST).read_text())
+    d = m["downloads"][platform]
+    assert d["sha256"] == sha256(archive), "the archive's digest differs"
+    program = unpacked / d["program"]
+    if kind != "zip":
+        program.chmod(0o755)
+    [option] = [o for o in m["options"] if o["name"] == "net"]
+    argv = [str(program), *m["args"]]
+    for net in option["choices"]:
+        # The default from the program's directory, the others from the
+        # archive's: it must start in both.
+        default = net == option["default"]
+        e = Engine(argv, program.parent if default else unpacked)
         e.send("aei")
         _, hello = e.until("aeiok", 60)
+        e.send(f"setoption name net value {net}")
         e.send("isready")
-        e.until("readyok", 60)
-        e.send("newgame")
-        # 2 s a move with no reserve: the setup must stop in time even
-        # though setup_visits is far more than a CPU searches in 2 s.
-        for k, v in [("tcmove", 2), ("tcreserve", 0), ("greserve", 0), ("sreserve", 0)]:
-            e.send(f"setoption name {k} value {v}")
-        t0 = time.monotonic()
-        e.send("go")
-        setup, _ = e.until("bestmove", 30)
-        setup_secs = time.monotonic() - t0
-        assert setup_secs < 2.0, f"{name}: the setup took {setup_secs:.1f} s at 2 s a move"
-        e.send(f"makemove {setup.split(' ', 1)[1]}")
-        e.send("makemove ra8 rb8 rc8 rd8 re8 rf8 rg8 rh8 ha7 db7 cc7 ed7 me7 cf7 dg7 hh7")
-        t0 = time.monotonic()
-        e.send("go")
-        move, lines = e.until("bestmove", 30)
-        move_secs = time.monotonic() - t0
-        assert move_secs < 2.0, f"{name}: the move took {move_secs:.1f} s at 2 s a move"
-        e.send("quit")
-        e.p.wait(30)
-        logs = [line for line in hello + lines if line.startswith("log")]
-        print(f"{name}: setup in {setup_secs:.2f} s, {move} in {move_secs:.2f} s; {'; '.join(logs)}")
+        _, said = e.until("readyok", 60)
+        # The net's own label, once: in the opening phase for the default,
+        # again before `readyok` for one chosen.
+        ids = [line for line in (hello if default else said) if line.startswith("id version ")]
+        assert len(ids) == 1 and f"[{net}]" in ids[0], f"{net}: {ids}"
+        assert not (default and any(line.startswith("id ") for line in said)), f"{net}: {said}"
+        play(e, net, ids[0])
     shutil.rmtree(unpacked, ignore_errors=True)
+
+
+def play(e, net, version):
+    e.send("newgame")
+    # 2 s a move with no reserve: the setup must stop in time even
+    # though setup_visits is far more than a CPU searches in 2 s.
+    for k, v in [("tcmove", 2), ("tcreserve", 0), ("greserve", 0), ("sreserve", 0)]:
+        e.send(f"setoption name {k} value {v}")
+    t0 = time.monotonic()
+    e.send("go")
+    setup, _ = e.until("bestmove", 30)
+    setup_secs = time.monotonic() - t0
+    assert setup_secs < 2.0, f"{net}: the setup took {setup_secs:.1f} s at 2 s a move"
+    e.send(f"makemove {setup.split(' ', 1)[1]}")
+    e.send("makemove ra8 rb8 rc8 rd8 re8 rf8 rg8 rh8 ha7 db7 cc7 ed7 me7 cf7 dg7 hh7")
+    t0 = time.monotonic()
+    e.send("go")
+    move, lines = e.until("bestmove", 30)
+    move_secs = time.monotonic() - t0
+    assert move_secs < 2.0, f"{net}: the move took {move_secs:.1f} s at 2 s a move"
+    e.send("quit")
+    e.p.wait(30)
+    logs = [line for line in lines if line.startswith("log")]
+    print(f"{version}: setup in {setup_secs:.2f} s, {move} in {move_secs:.2f} s; {'; '.join(logs)}")
 
 
 def main(argv):
@@ -288,7 +292,7 @@ def main(argv):
         package(*args)
     elif cmd == "manifests" and len(args) == 3:
         manifests(*args)
-    elif cmd == "smoke" and len(args) in (1, 2):
+    elif cmd == "smoke" and len(args) == 1:
         smoke(*args)
     else:
         raise SystemExit(__doc__)
