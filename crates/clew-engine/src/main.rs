@@ -20,7 +20,12 @@
 //! (playouts a turn, or a decision with `whole_turn` 0, at most: the time
 //! control still stops it sooner; 0, the default here, searches by time
 //! alone), `max_visits`, `setup_visits`, `batch`, `turns_slope` (the turns-left utility's size,
-//! 0 for off), `setup_temp` (sample setups from the search's visits at
+//! 0 for off), `c_puct` (the exploration constant, 1.1) and KataGo's
+//! dynamic cPUCT (this engine only: `c_puct_log`, growth with the log of a
+//! node's playouts, on the scale of `c_puct_base`, 500; `stdev_scale`,
+//! how far to scale by the spread of a node's playouts against
+//! `stdev_prior`, 0.4, mixed in as `stdev_prior_weight` playouts, 2; both
+//! parts are off, at 0, by default), `setup_temp` (sample setups from the search's visits at
 //! this temperature, from a seed that differs each run; 0.3 by default, 0
 //! plays the most visited), `move_temp` (sample each step of a move
 //! from the search's visits at this temperature, or from the priors when
@@ -760,6 +765,23 @@ impl Aei {
                         let mb: usize =
                             value.parse().map_err(|_| format!("{name}: not a number: {value}"))?;
                         self.player.cfg.max_memory = mb << 20;
+                    }
+                    "c_puct" | "c_puct_log" | "c_puct_base" | "stdev_scale" | "stdev_prior"
+                    | "stdev_prior_weight" => {
+                        let v: f32 = value.parse().map_err(|_| format!("{name}: not a number: {value}"))?;
+                        let positive = matches!(name, "c_puct_base" | "stdev_prior");
+                        if !v.is_finite() || v < 0.0 || (positive && v == 0.0) {
+                            return Err(format!("{name}: out of range: {value}"));
+                        }
+                        let cfg = &mut self.player.cfg;
+                        match name {
+                            "c_puct" => cfg.c_puct = v,
+                            "c_puct_log" => cfg.c_puct_log = v,
+                            "c_puct_base" => cfg.c_puct_base = v,
+                            "stdev_scale" => cfg.stdev_scale = v,
+                            "stdev_prior" => cfg.stdev_prior = v,
+                            _ => cfg.stdev_prior_weight = v,
+                        }
                     }
                     "turns_slope" => {
                         self.player.cfg.turns_slope =

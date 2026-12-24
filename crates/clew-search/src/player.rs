@@ -182,6 +182,11 @@ impl Player {
         Ok(())
     }
 
+    /// The search tree, for measuring it.
+    pub fn tree(&self) -> &Tree {
+        &self.tree
+    }
+
     /// The last search root's edges, most visited first.
     pub fn root_edges(&self) -> Vec<RootEdge> {
         if self.tree.root == NONE {

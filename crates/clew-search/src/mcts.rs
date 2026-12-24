@@ -58,6 +58,18 @@ impl<R: Repetitions> Repetitions for PathReps<'_, R> {
 #[derive(Clone, Debug)]
 pub struct SearchConfig {
     pub c_puct: f32,
+    /// KataGo's dynamic cPUCT, in two parts, each off at 0. First, growth
+    /// with a node's playouts N below it: `c_puct_log` · ln((N +
+    /// `c_puct_base`) / `c_puct_base`) is added to `c_puct`.
+    pub c_puct_log: f32,
+    pub c_puct_base: f32,
+    /// Second, scaling by how much the values of a node's playouts vary:
+    /// the sum is multiplied by 1 + `stdev_scale` · (σ / `stdev_prior` − 1),
+    /// where σ is their standard deviation with `stdev_prior` mixed in as
+    /// `stdev_prior_weight` playouts ([`Node::stdev`]).
+    pub stdev_scale: f32,
+    pub stdev_prior: f32,
+    pub stdev_prior_weight: f32,
     pub fpu_reduction: f32,
     pub root_fpu_reduction: f32,
     /// Total Dirichlet alpha, spread over the root's legal actions.
@@ -93,10 +105,31 @@ pub struct SearchConfig {
     pub turns_threshold: f32,
 }
 
+impl SearchConfig {
+    /// The exploration constant at `node`, with `total` playouts below it:
+    /// `c_puct`, or KataGo's dynamic cPUCT.
+    fn explore_c(&self, node: &Node, total: u32) -> f32 {
+        let mut c = self.c_puct;
+        if self.c_puct_log != 0.0 {
+            c += self.c_puct_log * (total as f32 / self.c_puct_base).ln_1p();
+        }
+        if self.stdev_scale != 0.0 {
+            let stdev = node.stdev(self.stdev_prior, self.stdev_prior_weight);
+            c *= 1.0 + self.stdev_scale * (stdev / self.stdev_prior - 1.0);
+        }
+        c
+    }
+}
+
 impl Default for SearchConfig {
     fn default() -> Self {
         SearchConfig {
             c_puct: 1.1,
+            c_puct_log: 0.0,
+            c_puct_base: 500.0,
+            stdev_scale: 0.0,
+            stdev_prior: 0.4,
+            stdev_prior_weight: 2.0,
             fpu_reduction: 0.2,
             root_fpu_reduction: 0.0,
             dirichlet_total_alpha: 10.0,
@@ -138,6 +171,9 @@ pub struct Node {
     /// The network's value for the side to move.
     pub u: f32,
     pub q: f32,
+    /// The mean square of the values Q is the mean of (read it with
+    /// [`Node::mean_square`]).
+    q_sq: f32,
     /// Turns left in the game: the mean, over the network's estimate
     /// here and the playouts that came through, of the turns left where
     /// each playout ended plus the turns it took to get there. (Not
@@ -159,6 +195,7 @@ pub struct Node {
     /// as many new visits have come through its children.
     pub ghost_n: u32,
     pub ghost_q: f32,
+    ghost_q_sq: f32,
 }
 
 impl Node {
@@ -170,6 +207,7 @@ impl Node {
             n: 0,
             u: 0.0,
             q: terminal.unwrap_or(0.0),
+            q_sq: 0.0,
             turns: 0.0,
             turns_n: 0,
             evaluated: terminal.is_some(),
@@ -178,7 +216,27 @@ impl Node {
             collapsed: false,
             ghost_n: 0,
             ghost_q: 0.0,
+            ghost_q_sq: 0.0,
         }
+    }
+
+    /// The mean square of the playouts' values: all ±1 once proven.
+    fn mean_square(&self) -> f32 {
+        if self.terminal.is_some() { self.q * self.q } else { self.q_sq }
+    }
+
+    /// The standard deviation of the playouts' values, as KataGo estimates
+    /// it: with `weight` more playouts of standard deviation `prior`
+    /// around the same mean, and `prior` itself before the second playout.
+    pub fn stdev(&self, prior: f32, weight: f32) -> f32 {
+        if self.n <= 1 {
+            return prior;
+        }
+        let n = self.n as f32;
+        let variance = (self.mean_square() - self.q * self.q).max(0.0);
+        // KataGo's ((q² + prior²)·w + mean_square·n) / (w + n − 1) − q²,
+        // rearranged so that no large terms cancel.
+        ((prior * prior * weight + variance * n + self.q * self.q) / (weight + n - 1.0)).sqrt()
     }
 }
 
@@ -684,6 +742,7 @@ impl Tree {
         let reduction = if is_root { cfg.root_fpu_reduction } else { cfg.fpu_reduction };
         let fpu = node.q - reduction * visited_policy.sqrt();
         let sooner = cfg.turns_slope > 0.0 && self.turns_known;
+        let c = cfg.explore_c(node, total);
         // Edges proven lost need no more playouts while another is open.
         let open = node.edges.iter().any(|e| !self.edge_lost(e));
         let mut best = 0;
@@ -706,7 +765,7 @@ impl Tree {
                     q
                 }
             };
-            let score = puct(q, e.prior, e.n, sqrt_total, cfg.c_puct);
+            let score = puct(q, e.prior, e.n, sqrt_total, c);
             if score > best_score {
                 best_score = score;
                 best = i;
@@ -972,12 +1031,14 @@ impl Tree {
             let node = &self.nodes[id as usize];
             let mut n = 1u32;
             let mut sum = node.u;
+            let mut sum_sq = node.u * node.u;
             for e in &node.edges {
                 if e.n > 0 && e.child != NONE {
                     let child = &self.nodes[e.child as usize];
                     if child.evaluated {
                         n += e.n;
                         sum += e.n as f32 * self.child_q(e);
+                        sum_sq += e.n as f32 * child.mean_square();
                     }
                 }
             }
@@ -985,9 +1046,11 @@ impl Tree {
             let ghost = node.ghost_n.saturating_sub(n - 1);
             n += ghost;
             sum += ghost as f32 * node.ghost_q;
+            sum_sq += ghost as f32 * node.ghost_q_sq;
             let node = &mut self.nodes[id as usize];
             node.n = n;
             node.q = sum / n as f32;
+            node.q_sq = sum_sq / n as f32;
             if node.terminal.is_some() {
                 left = node.turns;
             } else {
@@ -1019,13 +1082,17 @@ impl Tree {
             // stays as a ghost beside the new children, and so do its
             // turns left.
             let (n, q, u) = (node.n, node.q, node.u);
+            let q_sq = node.mean_square();
             node.ghost_n = n.saturating_sub(1);
             node.ghost_q = if n > 1 { ((q * n as f32 - u) / (n - 1) as f32).clamp(-1.0, 1.0) } else { 0.0 };
+            node.ghost_q_sq =
+                if n > 1 { ((q_sq * n as f32 - u * u) / (n - 1) as f32).clamp(0.0, 1.0) } else { 0.0 };
         }
         node.evaluated = true;
         node.n = 1 + node.ghost_n;
         node.u = value;
         node.q = (value + node.ghost_n as f32 * node.ghost_q) / node.n as f32;
+        node.q_sq = (value * value + node.ghost_n as f32 * node.ghost_q_sq) / node.n as f32;
         if !collapsed {
             node.turns = turns;
             node.turns_n = 1;
@@ -1093,8 +1160,9 @@ impl Tree {
         let total: u32 = root.edges.iter().map(|e| e.n).sum();
         let Some(best) = (0..root.edges.len()).max_by_key(|&i| root.edges[i].n) else { return Vec::new() };
         let sqrt_total = (total.max(1) as f32).sqrt();
+        let c = cfg.explore_c(root, total);
         let b = &root.edges[best];
-        let best_score = puct(self.edge_q(b), b.prior, b.n, sqrt_total, cfg.c_puct);
+        let best_score = puct(self.edge_q(b), b.prior, b.n, sqrt_total, c);
         root.edges
             .iter()
             .enumerate()
@@ -1107,7 +1175,7 @@ impl Tree {
                     let forced = (cfg.forced_k * e.prior * total as f32).sqrt().floor() as u32;
                     let q = self.edge_q(e);
                     let mut m = forced.min(e.n);
-                    while m > 0 && puct(q, e.prior, e.n - m, sqrt_total, cfg.c_puct) >= best_score {
+                    while m > 0 && puct(q, e.prior, e.n - m, sqrt_total, c) >= best_score {
                         m -= 1;
                     }
                     n = (e.n - m) as f32;
@@ -1716,5 +1784,56 @@ mod tests {
         let best = root.edges.iter().max_by_key(|e| e.n).unwrap();
         // The first step of the goal: the rabbit north.
         assert_eq!(best.action, Action::Step { from: 40, dir: clew_core::Dir::N }, "{root:?}");
+    }
+
+    /// [`Node::stdev`] is KataGo's estimate, written another way.
+    #[test]
+    fn stdev_is_katagos() {
+        let mut node = Node::new(pruning_game().state);
+        node.terminal = None;
+        assert_eq!(node.stdev(0.4, 2.0), 0.4, "the prior before any playout");
+        for (n, q, q_sq) in [(2u32, 0.5f32, 0.3f32), (10, -0.2, 0.2), (500, 0.9, 0.82)] {
+            (node.n, node.q, node.q_sq) = (n, q, q_sq);
+            let (w, nf) = (2.0, n as f32);
+            let kata = (((q * q + 0.16) * w + q_sq * nf) / (w + nf - 1.0) - q * q).sqrt();
+            assert!((node.stdev(0.4, w) - kata).abs() < 1e-5, "{} {kata}", node.stdev(0.4, w));
+        }
+    }
+
+    #[test]
+    fn dynamic_c_puct() {
+        let mut node = Node::new(pruning_game().state);
+        (node.n, node.q, node.q_sq) = (1000, 0.0, 0.04);
+        let fixed = SearchConfig::default();
+        assert_eq!(fixed.explore_c(&node, 999), fixed.c_puct, "off by default");
+        let log = SearchConfig { c_puct_log: 0.45, ..SearchConfig::default() };
+        assert!((log.explore_c(&node, 1000) - (1.1 + 0.45 * 3f32.ln())).abs() < 1e-5);
+        // A spread of 0.2, half the prior: a little over half of c.
+        let var = SearchConfig { stdev_scale: 1.0, ..SearchConfig::default() };
+        assert!((var.explore_c(&node, 999) / 0.55 - 1.0).abs() < 0.01);
+        node.q_sq = 0.64;
+        assert!(var.explore_c(&node, 999) > 2.1);
+    }
+
+    /// Every node's mean square is at least its mean's square and at most
+    /// 1, through batches, proofs, memory pruning and expansion again.
+    #[test]
+    fn mean_squares_hold_through_pruning() {
+        let game = pruning_game();
+        let cfg = SearchConfig { stdev_scale: 0.85, c_puct_log: 0.45, ..SearchConfig::default() };
+        let mut tree = Tree::new();
+        tree.set_root(game.state, &game.reps, usize::MAX);
+        let mut rng = Rng::new(3);
+        for _ in 0..4 {
+            search_hashed(&mut tree, &game, &cfg, 3000, &mut rng);
+            for n in tree.nodes.iter().filter(|n| n.evaluated && n.n > 0) {
+                let sq = n.mean_square();
+                assert!(sq >= n.q * n.q - 1e-4 && sq <= 1.0 + 1e-4, "{sq} {}", n.q);
+            }
+            check_graph(&tree);
+            let half = tree.bytes() / 2;
+            tree.shrink(half);
+        }
+        assert!(tree.nodes.iter().any(|n| n.ghost_n > 0), "nothing was expanded again");
     }
 }
