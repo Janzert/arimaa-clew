@@ -325,3 +325,18 @@ def test_a_pace_plays_at_its_own_time_control(capsys):
     a.handle("setoption name pace_move value 0")
     a.handle("setoption name pace_reserve value 0")
     assert a.pace_left == {} and close(a.turn_seconds(), 102.0 + 18.0 - 0.3), "off again: the game's"
+
+
+def test_dynamic_c_puct_options_are_accepted(capsys):
+    import io
+
+    def play(options):
+        a = Aei("uniform", "cpu", visits=400, setup_visits=8)
+        a.engine.new_game()
+        a.engine.set_position("g", "[rrrrrrrrhdcemcdh                                HDCMECDHRRRRRRRR]")
+        a.run(io.StringIO(options + "go\nquit\n"))
+        return capsys.readouterr().out
+
+    on = play("setoption name stdev_scale value 0.85\nsetoption name stdev_prior value 0.13\n")
+    assert "Error" not in on and "bestmove" in on
+    assert "Error" in play("setoption name stdev_prior value 0\n"), "out of range"

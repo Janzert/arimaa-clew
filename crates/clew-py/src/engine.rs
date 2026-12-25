@@ -99,6 +99,26 @@ impl Engine {
         self.player.cfg.turns_slope = slope;
     }
 
+    /// Sets `c_puct` or one of dynamic cPUCT's settings (`c_puct_log`,
+    /// `c_puct_base`, `stdev_scale`, `stdev_prior`, `stdev_prior_weight`).
+    fn set_exploration(&mut self, name: &str, value: f32) -> PyResult<()> {
+        let positive = matches!(name, "c_puct_base" | "stdev_prior");
+        if !value.is_finite() || value < 0.0 || (positive && value == 0.0) {
+            return Err(PyValueError::new_err(format!("{name}: out of range: {value}")));
+        }
+        let cfg = &mut self.player.cfg;
+        match name {
+            "c_puct" => cfg.c_puct = value,
+            "c_puct_log" => cfg.c_puct_log = value,
+            "c_puct_base" => cfg.c_puct_base = value,
+            "stdev_scale" => cfg.stdev_scale = value,
+            "stdev_prior" => cfg.stdev_prior = value,
+            "stdev_prior_weight" => cfg.stdev_prior_weight = value,
+            _ => return Err(PyValueError::new_err(format!("unknown setting: {name}"))),
+        }
+        Ok(())
+    }
+
     /// Sample setups from the search's visits at this temperature (0.3 by
     /// default); 0 plays the most visited.
     fn set_setup_temp(&mut self, temp: f64) {

@@ -40,6 +40,9 @@ is the share a move plans instead once the game looks decided: when the
 engine's last search for this side ended at a value of at least
 ``decided_value`` (0.9 by default) either way. Setups keep all of these at
 their defaults.
+``c_puct`` (1.1) is the exploration constant; ``c_puct_log``,
+``c_puct_base``, ``stdev_scale``, ``stdev_prior`` and
+``stdev_prior_weight`` are KataGo's dynamic cPUCT, off by default.
 A pace (``pace_move``, ``pace_reserve``, ``pace_percent``, 100 by default,
 ``pace_max`` and ``pace_turntime``, in seconds, as ``tcmove`` and the rest,
 0 for none) plays a game as if at a faster time control than its own: with
@@ -200,6 +203,7 @@ def turn_seconds(tc, side, setup, factor, share, floor):
     return max(min(budget, limit - used - lag), 0.1)
 
 
+EXPLORATION_OPTIONS = ("c_puct", "c_puct_log", "c_puct_base", "stdev_scale", "stdev_prior", "stdev_prior_weight")
 PACE_OPTIONS = {"pace_move": "move", "pace_reserve": "reserve", "pace_percent": "percent",
                 "pace_max": "max", "pace_turntime": "turntime"}
 
@@ -450,6 +454,8 @@ class Aei:
                         self.engine.set_whole_setup(value.lower() in ("1", "true", "yes", "on"))
                     elif name == "turns_slope":
                         self.engine.set_turns_slope(float(value))
+                    elif name in EXPLORATION_OPTIONS:
+                        self.engine.set_exploration(name, float(value))
                     elif name == "early_stop":
                         self.engine.set_early_stop(float(value))
                     elif name == "time_factor":

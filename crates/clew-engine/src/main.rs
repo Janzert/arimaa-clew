@@ -21,7 +21,7 @@
 //! control still stops it sooner; 0, the default here, searches by time
 //! alone), `max_visits`, `setup_visits`, `batch`, `turns_slope` (the turns-left utility's size,
 //! 0 for off), `c_puct` (the exploration constant, 1.1) and KataGo's
-//! dynamic cPUCT (this engine only: `c_puct_log`, growth with the log of a
+//! dynamic cPUCT (`c_puct_log`, growth with the log of a
 //! node's playouts, on the scale of `c_puct_base`, 500; `stdev_scale`,
 //! how far to scale by the spread of a node's playouts against
 //! `stdev_prior`, 0.4, mixed in as `stdev_prior_weight` playouts, 2; both
