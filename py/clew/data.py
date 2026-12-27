@@ -112,12 +112,69 @@ def _concat(parts):
     return {k: _concat_field(k, [p[k] for p in parts]) for k in FIELDS}
 
 
+# The window holds records in a smaller form than the shards' arrays, with
+# nothing lost. A square holds one piece at most, so a board's 12 bitboards
+# are 4 bit planes of its squares' classes (0 empty, else 1 + the
+# bitboard's index). The policy's rows are joined without their padding:
+# row i's entries are ``policy_at[i]:policy_at[i + 1]``.
+BOARD_FIELDS = ("boards", "future", "final")
+ROW_FIELDS = tuple(k for k in FIELDS if k not in ("policy_idx", "policy_p"))
+
+
+def pack_boards(words):
+    """uint64 (..., 12) bitboards -> uint64 (..., 4) class bit planes."""
+    planes = np.zeros(words.shape[:-1] + (4,), dtype=np.uint64)
+    for k in range(12):
+        for b in range(4):
+            if (k + 1) >> b & 1:
+                planes[..., b] |= words[..., k]
+    if not np.array_equal(unpack_planes(planes), words):
+        raise ValueError("a board has two pieces on one square")
+    return planes
+
+
+def unpack_planes(planes):
+    """The bitboards ``pack_boards`` was given."""
+    words = np.empty(planes.shape[:-1] + (12,), dtype=np.uint64)
+    for k in range(12):
+        w = np.full(planes.shape[:-1], ~np.uint64(0))
+        for b in range(4):
+            w &= planes[..., b] if (k + 1) >> b & 1 else ~planes[..., b]
+        words[..., k] = w
+    return words
+
+
+def compact(recs):
+    """Records in the window's form."""
+    out = {k: pack_boards(recs[k]) if k in BOARD_FIELDS else recs[k] for k in ROW_FIELDS}
+    valid = recs["policy_idx"] >= 0
+    out["policy_idx"] = recs["policy_idx"][valid]
+    out["policy_p"] = recs["policy_p"][valid]
+    out["policy_at"] = np.concatenate([[0], np.cumsum(valid.sum(axis=1), dtype=np.int64)])
+    return out
+
+
+def take_rows(data, idx):
+    """Rows ``idx`` of records in the window's form, as the shards have
+    them (the policy padded to the longest row taken)."""
+    out = {k: unpack_planes(data[k][idx]) if k in BOARD_FIELDS else data[k][idx] for k in ROW_FIELDS}
+    start = data["policy_at"][idx]
+    count = data["policy_at"][idx + 1] - start
+    valid = np.arange(count.max(initial=0)) < count[:, None]
+    at = (start[:, None] + np.arange(valid.shape[1]))[valid]
+    for k, fill in (("policy_idx", -1), ("policy_p", 0)):
+        out[k] = np.full(valid.shape, fill, dtype=data[k].dtype)
+        out[k][valid] = data[k][at]
+    return out
+
+
 class Window:
     """The newest shards in a directory, up to the window size.
 
-    Only the joined arrays are kept: a shard already in the window is a
-    slice of them, and each field is rebuilt and the old one dropped before
-    the next, so memory is about one copy of the window plus one field.
+    Only the joined arrays are kept, in ``compact``'s form: a shard already
+    in the window is a slice of them, and each field is rebuilt and the old
+    one dropped before the next, so memory is about one copy of the window
+    plus one field.
     """
 
     def __init__(self, shard_dir, files=None):
@@ -139,7 +196,7 @@ class Window:
                 rows = stop - start
             else:
                 with np.load(f) as z:
-                    fresh[f] = {k: z[k] for k in FIELDS}
+                    fresh[f] = compact({k: z[k] for k in FIELDS})
                 rows = len(fresh[f]["z"])
             chosen.append(f)
             n += rows
@@ -148,27 +205,41 @@ class Window:
         chosen.reverse()
         old, old_spans = self.data, self.spans
 
+        old_at = old["policy_at"] if old is not None else None
+
         def part(f, k):
             if f in fresh:
                 return fresh[f][k]
             start, stop = old_spans[f]
+            if k in ("policy_idx", "policy_p"):
+                start, stop = old_at[start], old_at[stop]
             return old[k][start:stop]
+
+        def lengths(f):
+            if f in fresh:
+                return np.diff(fresh[f]["policy_at"])
+            start, stop = old_spans[f]
+            return np.diff(old_at[start:stop + 1])
 
         if chosen:
             data = {}
             for k in FIELDS:
-                data[k] = _concat_field(k, [part(f, k) for f in chosen])
-                if old is not None:
-                    old[k] = None
+                data[k] = np.concatenate([part(f, k) for f in chosen])
+                # The parts joined, from the old window and the new shards.
+                for d in (old, *fresh.values()):
+                    if d is not None:
+                        d[k] = None
+                _trim_heap()
+            data["policy_at"] = np.concatenate([[0], np.cumsum(np.concatenate([lengths(f) for f in chosen]))])
             spans, at = {}, 0
             for f in chosen:
-                rows = len(fresh[f]["z"]) if f in fresh else old_spans[f][1] - old_spans[f][0]
+                rows = len(fresh[f]["policy_at"]) - 1 if f in fresh else old_spans[f][1] - old_spans[f][0]
                 spans[f] = (at, at + rows)
                 at += rows
             self.data, self.spans = data, spans
         else:
             self.data, self.spans = None, {}
-        del fresh, old, part
+        del fresh, old, old_at, part, lengths
         _trim_heap()
         self.size = n
         if self.data is not None:
@@ -195,18 +266,18 @@ def unpack_board(words, mirror_mask):
 
 
 def make_batch(window, batch_size, rng, device, q_mix=0.5, single=False, mirror_aug=True, features=False):
-    d = window.data
     cdf = getattr(window, "cdf", None)
     if cdf is not None:
         idx = cdf.searchsorted(rng.random(batch_size), side="right")
     else:
         idx = rng.choice(window.size, size=batch_size, p=window.probs)
-    meta = d["meta"][idx]
+    d = take_rows(window.data, idx)
+    meta = d["meta"]
     setup = meta[:, 1] != 255
     mir = (rng.random(batch_size) < (0.5 if mirror_aug else 0.0)) & ~setup
-    x = encode_states(d["boards"][idx], meta, d["turn"][idx], mir, single, features)
-    pidx = d["policy_idx"][idx].astype(np.int64)
-    pval = d["policy_p"][idx]
+    x = encode_states(d["boards"], meta, d["turn"], mir, single, features)
+    pidx = d["policy_idx"].astype(np.int64)
+    pval = d["policy_p"]
     valid = pidx >= 0
     table = mirror()
     pidx_m = np.where(mir[:, None] & valid, table[np.clip(pidx, 0, None)], pidx)
@@ -216,10 +287,10 @@ def make_batch(window, batch_size, rng, device, q_mix=0.5, single=False, mirror_
     soft = np.zeros_like(policy)
     soft[rows[valid], pidx_m[valid]] = pval[valid] ** 0.25
     soft /= np.maximum(soft.sum(axis=1, keepdims=True), 1e-9)
-    opp = d["opp_action"][idx].astype(np.int64)
+    opp = d["opp_action"].astype(np.int64)
     opp = np.where(mir & (opp >= 0), table[np.clip(opp, 0, None)], opp)
-    z = d["z"][idx]
-    value = (1 - q_mix) * z + q_mix * d["root_q"][idx]
+    z = d["z"]
+    value = (1 - q_mix) * z + q_mix * d["root_q"]
     t = lambda a, dt=torch.float32: torch.as_tensor(a, dtype=dt, device=device)  # noqa: E731
     return {
         "x": t(x),
@@ -227,15 +298,15 @@ def make_batch(window, batch_size, rng, device, q_mix=0.5, single=False, mirror_
         "soft_policy": t(soft),
         "opp_action": t(opp, torch.int64),
         "value": t(value),
-        "stv": t(d["stv"][idx]),
-        "turns_left": t(d["turns_left"][idx]),
+        "stv": t(d["stv"]),
+        "turns_left": t(d["turns_left"]),
         # 255 (a resigned game: reason unknown) is no target.
         "reason": t(np.where(meta[:, 4] == 255, -100, meta[:, 4].astype(np.int64)), torch.int64),
         # A resigned game's turns left count to the resignation, and its
         # final board (and a future board past the resignation) is the
         # board it resigned on: train.losses leaves those targets out.
         "resigned": t(meta[:, 4] == 255, torch.bool),
-        "losses": t(d["losses"][idx].astype(np.float32)),
-        "future": t(unpack_board(d["future"][idx], mir), torch.int64),
-        "final": t(unpack_board(d["final"][idx], mir), torch.int64),
+        "losses": t(d["losses"].astype(np.float32)),
+        "future": t(unpack_board(d["future"], mir), torch.int64),
+        "final": t(unpack_board(d["final"], mir), torch.int64),
     }

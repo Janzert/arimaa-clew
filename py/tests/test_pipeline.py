@@ -3,10 +3,21 @@ planes self-play encoded, mirroring moves inputs and targets together, and
 the batch's targets are the records'."""
 
 import numpy as np
+import pytest
 import torch
 
 import clew
-from clew.data import FIELDS, Window, make_batch, save_shard, unpack_board
+from clew.data import (
+    FIELDS,
+    Window,
+    compact,
+    make_batch,
+    pack_boards,
+    save_shard,
+    take_rows,
+    unpack_board,
+    unpack_planes,
+)
 from clew.model import Net, NetConfig, count_flops
 
 
@@ -174,19 +185,28 @@ def test_transformer_net():
         assert torch.all(z(x)[1] == 0)
 
 
+def _fake_boards(rng, *shape):
+    """Bitboards of random boards, each square empty or one piece."""
+    classes = rng.integers(0, 13, (*shape, 64))
+    bits = classes[..., None, :] == np.arange(1, 13)[:, None]
+    return (bits.astype(np.uint64) << np.arange(64, dtype=np.uint64)).sum(axis=-1, dtype=np.uint64)
+
+
 def _fake_shard(rng, n, width):
+    # Policy rows as self-play writes them: the padding (-1, 0) last.
+    pad = np.arange(width) >= rng.integers(0, width + 1, n)[:, None]
     r = {
-        "boards": rng.integers(0, 2**63, (n, 4, 12), dtype=np.uint64),
+        "boards": _fake_boards(rng, n, 4),
         "meta": rng.integers(0, 255, (n, 8), dtype=np.uint8),
         "turn": rng.integers(0, 300, n).astype(np.uint32),
-        "policy_idx": rng.integers(-1, clew.NUM_ACTIONS, (n, width)).astype(np.int16),
-        "policy_p": rng.random((n, width), dtype=np.float32),
+        "policy_idx": np.where(pad, -1, rng.integers(0, clew.NUM_ACTIONS, (n, width))).astype(np.int16),
+        "policy_p": np.where(pad, 0, rng.random((n, width), dtype=np.float32)),
         "root_q": rng.random(n, dtype=np.float32),
         "z": rng.random(n, dtype=np.float32),
         "stv": rng.random((n, 3), dtype=np.float32),
         "turns_left": rng.random(n, dtype=np.float32),
-        "future": rng.integers(0, 2**63, (n, 12), dtype=np.uint64),
-        "final": rng.integers(0, 2**63, (n, 12), dtype=np.uint64),
+        "future": _fake_boards(rng, n),
+        "final": _fake_boards(rng, n),
         "losses": rng.integers(0, 2, (n, 12), dtype=np.uint8),
         "opp_action": rng.integers(-1, clew.NUM_ACTIONS, n).astype(np.int32),
         "weight": rng.random(n, dtype=np.float32) + 0.1,
@@ -218,14 +238,25 @@ def test_window_keeps_the_newest_shards_across_loads(tmp_path, monkeypatch):
                 break
         expect = _concat(newest)
         assert size == n
+        got = take_rows(w.data, np.arange(n))
         for k in FIELDS:
-            got = w.data[k]
+            want_k = expect[k]
             if k in ("policy_idx", "policy_p"):
-                width = expect[k].shape[1]
-                assert (got[:, width:] == (-1 if k == "policy_idx" else 0)).all()
-                got = got[:, :width]
-            assert np.array_equal(got, expect[k]), (g, k)
+                width = got[k].shape[1]
+                assert (want_k[:, width:] == (-1 if k == "policy_idx" else 0)).all()
+                want_k = want_k[:, :width]
+            assert got[k].dtype == want_k.dtype and np.array_equal(got[k], want_k), (g, k)
         assert np.allclose(w.probs, expect["weight"] / expect["weight"].sum())
+
+
+def test_packed_boards_unpack_to_the_same_bitboards():
+    boards = _fake_boards(np.random.default_rng(3), 50, 4)
+    planes = pack_boards(boards)
+    assert planes.nbytes * 3 == boards.nbytes
+    assert np.array_equal(unpack_planes(planes), boards)
+    boards[7, 2, :2] = 1  # two pieces on one square can't be packed
+    with pytest.raises(ValueError):
+        pack_boards(boards)
 
 
 def test_batches_sample_the_window_as_rng_choice_would(tmp_path):
@@ -372,7 +403,7 @@ def test_resigned_records_leave_out_their_truncated_targets():
     r = records()
     n = len(r["z"])
     w = Window.__new__(Window)
-    w.data, w.size, w.probs = r, n, None
+    w.data, w.size, w.probs = compact(r), n, None
     b = make_batch(w, 64, np.random.default_rng(1), "cpu")
     with torch.no_grad():
         out = net(b["x"], aux=True)
