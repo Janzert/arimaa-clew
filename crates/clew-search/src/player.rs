@@ -112,12 +112,24 @@ pub struct Player {
 /// sooner, in positions already won or lost (see [`SearchConfig`]).
 pub const TURNS_SLOPE: f32 = 0.01;
 
+/// Dynamic cPUCT's scaling by the spread of the values, for play (see
+/// [`SearchConfig`]; self-play searches with a fixed `c_puct`). The prior is
+/// about the spread the r026 nets' searches have; an earlier net's may be
+/// wider.
+pub const STDEV_SCALE: f32 = 0.85;
+pub const STDEV_PRIOR: f32 = 0.13;
+
 impl Player {
     pub fn new(seed: u64) -> Player {
         Player {
             game: howdah_arimaa::Game::new(),
             tree: Tree::new(),
-            cfg: SearchConfig { turns_slope: TURNS_SLOPE, ..SearchConfig::default() },
+            cfg: SearchConfig {
+                turns_slope: TURNS_SLOPE,
+                stdev_scale: STDEV_SCALE,
+                stdev_prior: STDEV_PRIOR,
+                ..SearchConfig::default()
+            },
             rng: Rng::new(seed),
             setup_temp: 0.3,
             move_temp: 0.0,
@@ -1078,6 +1090,14 @@ mod tests {
             values.resize(n, 0.0);
             Ok(())
         }
+    }
+
+    #[test]
+    fn play_scales_c_puct_and_self_play_does_not() {
+        let play = Player::new(1).cfg;
+        assert_eq!((play.stdev_scale, play.stdev_prior), (STDEV_SCALE, STDEV_PRIOR));
+        assert_eq!(SearchConfig::default().stdev_scale, 0.0);
+        assert_eq!(crate::selfplay::SelfPlayConfig::default().search.stdev_scale, 0.0);
     }
 
     fn opened() -> Player {

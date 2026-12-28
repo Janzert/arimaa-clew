@@ -40,9 +40,12 @@ is the share a move plans instead once the game looks decided: when the
 engine's last search for this side ended at a value of at least
 ``decided_value`` (0.9 by default) either way. Setups keep all of these at
 their defaults.
-``c_puct`` (1.1) is the exploration constant; ``c_puct_log``,
-``c_puct_base``, ``stdev_scale``, ``stdev_prior`` and
-``stdev_prior_weight`` are KataGo's dynamic cPUCT, off by default.
+``c_puct`` (1.1) is the exploration constant, which KataGo's dynamic cPUCT
+varies: ``stdev_scale`` (0.85 by default, 0 for off) is how far to scale it
+by the spread of a node's playouts against ``stdev_prior`` (0.13), mixed in
+as ``stdev_prior_weight`` playouts (2); ``c_puct_log`` (0, the default, is
+off) is its growth with the log of a node's playouts, on the scale of
+``c_puct_base`` (500).
 A pace (``pace_move``, ``pace_reserve``, ``pace_percent``, 100 by default,
 ``pace_max`` and ``pace_turntime``, in seconds, as ``tcmove`` and the rest,
 0 for none) plays a game as if at a faster time control than its own: with

@@ -24,8 +24,8 @@
 //! dynamic cPUCT (`c_puct_log`, growth with the log of a
 //! node's playouts, on the scale of `c_puct_base`, 500; `stdev_scale`,
 //! how far to scale by the spread of a node's playouts against
-//! `stdev_prior`, 0.4, mixed in as `stdev_prior_weight` playouts, 2; both
-//! parts are off, at 0, by default), `setup_temp` (sample setups from the search's visits at
+//! `stdev_prior`, 0.13, mixed in as `stdev_prior_weight` playouts, 2; by
+//! default the first is off, at 0, and the second on, at 0.85), `setup_temp` (sample setups from the search's visits at
 //! this temperature, from a seed that differs each run; 0.3 by default, 0
 //! plays the most visited), `move_temp` (sample each step of a move
 //! from the search's visits at this temperature, or from the priors when

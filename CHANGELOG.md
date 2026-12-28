@@ -4,6 +4,15 @@ Notable changes to Clew's engine and its public nets, newest first.
 Releases are tagged with their date (`v2026.12.22`). The nets, their
 runs and their results are in [docs/NETS.md](docs/NETS.md).
 
+## Unreleased
+
+- **Stronger search:** play explores more where a position's playouts
+  disagree and less where they agree (KataGo's dynamic cPUCT, scaled by
+  the spread of the values). It is on by default (`stdev_scale` 0.85,
+  `stdev_prior` 0.13); `stdev_scale` 0 gives the fixed constant back. New
+  options too: `c_puct`, `stdev_prior_weight`, `c_puct_log` and
+  `c_puct_base`.
+
 ## 2026.12.22 (2026-12-22)
 
 The first release: the standalone AEI engine for Linux x86_64, Windows

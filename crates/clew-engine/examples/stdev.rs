@@ -27,6 +27,8 @@ fn main() -> Result<(), String> {
         let mut p = Player::new(u64::from(seed) * 1000 + u64::from(g));
         p.set_single(single);
         p.set_features(features);
+        // The spread that a fixed c_puct's searches have.
+        p.cfg.stdev_scale = 0.0;
         if let Some(c) = args.get(6) {
             p.cfg.c_puct = c.parse().map_err(|_| "C_PUCT")?;
         }

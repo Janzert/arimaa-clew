@@ -71,7 +71,10 @@ its board, steps left and the turn's starting board (plus the pending
 push or pull in single-step mode); repetition is decided by the game's
 history.
 
-- PUCT with c = 1.1 and FPU reduction 0.2 (0 at the root).
+- PUCT with c = 1.1 and FPU reduction 0.2 (0 at the root). In play only,
+  c is scaled at each node by the spread of its playouts' values, as in
+  KataGo's dynamic cPUCT: by 1 + 0.85 · (σ / 0.13 − 1), with 0.13 about
+  the spread the r026 nets' searches have.
 - Full searches: Dirichlet noise (total α 10 over the legal actions, 25%),
   root policy temperature 1.1, forced playouts (k = 2) and policy target
   pruning.
